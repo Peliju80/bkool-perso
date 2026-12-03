@@ -106,3 +106,11 @@ dialog::backdrop { background: rgba(0,0,0,.6); }
 .sumgrid b { display: block; font-size: 24px; }
 .sumgrid small { color: var(--muted); }
 .toast { position: fixed; left: 50%; bottom: 24px; transform: translateX(-50%); background: #2e3138; padding: 10px 16px; border-radius: 999px; box-shadow: 0 4px 20px rgba(0,0,0,.4); z-index: 10; max-width: 90vw; text-align: center; }
+
+/* Strava */
+.strava { background: #fc4c02; color: #fff; font-weight: 700; }
+.btn { display: inline-block; text-decoration: none; border-radius: 12px; padding: 12px 14px; }
+.hist .strava { float: right; padding: 6px 10px; font-size: 13px; margin-left: 8px; }
+.steps { padding-left: 20px; }
+.steps li { margin: 6px 0; }
+#summary .row, #stravaDlg .row { justify-content: flex-end; }

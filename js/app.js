@@ -4,6 +4,7 @@ import {
   PRESET_WORKOUTS, PRESET_ROUTES, randomRoute, workoutDuration, routeLength, routeClimb,
   stepAt, segAt, speedFrom, fmtTime,
 } from "./plans.js";
+import { buildTcx, tcxName } from "./tcx.js";
 
 const $ = (id) => document.getElementById(id);
 const fmt1 = (n) => n.toFixed(1).replace(".", ",");
@@ -228,9 +229,11 @@ function resetSession() {
   Object.assign(session, {
     kind: "libre", running: false, started: false, elapsed: 0, distance: 0, speed: 0, energy: 0,
     wSum: 0, wN: 0, wMax: 0, cSum: 0, cN: 0, plan: null, adj: 0, lastIndex: -1, finished: false,
+    track: [], startedAt: 0, lastSample: -1,
   });
 }
 function start() {
+  session.startedAt = Date.now();
   session.started = true;
   session.running = true;
   keepAwake(true);
@@ -250,8 +253,8 @@ function togglePause() {
 }
 function finish(showSummary = true) {
   const s = { ...session };
-  if (showSummary && s.elapsed >= 60) saveHistory(s);
-  if (showSummary) showSum(s);
+  const saved = showSummary && s.elapsed >= 60 ? saveHistory(s) : null;
+  if (showSummary) showSum(s, saved);
   resetSession();
   keepAwake(false);
   $("modeBar").hidden = false;
@@ -281,6 +284,15 @@ function tick() {
     const target = live.cadence === 0 && w === 0 ? 0 : speedFrom(w, slope, settings.weight + 10);
     session.speed += (target - session.speed) * Math.min(1, dt / 2.5);
     session.distance += session.speed * dt;
+    // Un point par seconde de pédalage, horodaté à l'heure réelle (pour Strava)
+    const sec = Math.floor(session.elapsed);
+    if (sec > session.lastSample) {
+      session.lastSample = sec;
+      session.track.push([
+        Math.round((Date.now() - session.startedAt) / 1000), Math.round(w), live.cadence ?? 0,
+        Math.round(session.distance), Math.round(session.speed * 100) / 100, 0,
+      ]);
+    }
     tickProgram();
   }
   renderMetrics();
@@ -559,6 +571,8 @@ function openRouteEditor(base) {
 // ---------- Bilan ----------
 function summaryOf(s) {
   return {
+    id: "s" + (s.startedAt || Date.now()),
+    start: new Date(s.startedAt || Date.now()).toISOString(),
     date: new Date().toISOString(),
     kind: s.kind,
     name: s.plan?.name ?? "Sortie libre",
@@ -570,14 +584,48 @@ function summaryOf(s) {
     kj: Math.round(s.energy / 1000),
   };
 }
+const MAX_TRACKS = 40; // les traces seconde par seconde des 40 dernières sorties
 function saveHistory(s) {
+  const entry = summaryOf(s);
   const h = store.get("history", []);
-  h.unshift(summaryOf(s));
+  h.unshift(entry);
   store.set("history", h.slice(0, 200));
+  try {
+    localStorage.setItem("bk.track." + entry.id, JSON.stringify(s.track));
+  } catch {
+    toast("Mémoire pleine : trace non gardée pour Strava", 4000);
+  }
+  // Ménage : on ne garde que les traces des sorties les plus récentes
+  const keep = new Set(h.slice(0, MAX_TRACKS).map((x) => "bk.track." + x.id));
+  Object.keys(localStorage).filter((k) => k.startsWith("bk.track.") && !keep.has(k)).forEach((k) => localStorage.removeItem(k));
   renderHistory();
+  return entry;
 }
-function showSum(s) {
-  const x = summaryOf(s);
+const getTrack = (entry) => {
+  try { return JSON.parse(localStorage.getItem("bk.track." + entry.id)); } catch { return null; }
+};
+
+// ---------- Export Strava (fichier TCX) ----------
+async function exportStrava(entry) {
+  const track = getTrack(entry);
+  if (!track?.length) { toast("Pas de trace enregistrée pour cette sortie", 4000); return; }
+  const name = tcxName(entry);
+  const file = new File([buildTcx(entry, track)], name, { type: "application/vnd.garmin.tcx+xml" });
+  // Téléchargement dans « Téléchargements » du téléphone
+  const url = URL.createObjectURL(file);
+  const a = Object.assign(document.createElement("a"), { href: url, download: name });
+  document.body.append(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 10000);
+  $("stravaFile").textContent = name;
+  $("stravaDlg").showModal();
+}
+
+function showSum(s, saved) {
+  const x = saved ?? summaryOf(s);
+  $("sumStrava").hidden = !saved;
+  $("sumStrava").onclick = () => exportStrava(saved);
   $("sumBody").innerHTML = `<p>${x.name}</p><div class="sumgrid">
     <div><b>${fmtTime(x.sec)}</b><small>durée</small></div>
     <div><b>${fmt2(x.km)}</b><small>km (estimés)</small></div>
@@ -605,6 +653,11 @@ function renderHistory() {
     d.innerHTML = `<div class="t"></div><div class="d"></div>`;
     d.firstChild.textContent = `${x.name} — ${fmtTime(x.sec)}`;
     d.lastChild.textContent = `${date} · ${x.avgW} W moy · ${x.maxW} W max · ${fmt1(x.km)} km · ${x.kj} kJ`;
+    if (x.id && localStorage.getItem("bk.track." + x.id)) {
+      const b = Object.assign(document.createElement("button"), { type: "button", className: "strava", textContent: "Strava ↗" });
+      b.onclick = () => exportStrava(x);
+      d.prepend(b);
+    }
     box.append(d);
   }
 }
@@ -633,6 +686,7 @@ $("demoBtn").onclick = async () => {
 $("startBtn").onclick = togglePause;
 $("stopBtn").onclick = () => { if (confirm("Terminer l'entraînement ?")) finish(true); };
 $("sumClose").onclick = () => $("summary").close();
+$("stravaClose").onclick = () => $("stravaDlg").close();
 $("minus").onclick = () => press(-1);
 $("plus").onclick = () => press(1);
 document.querySelectorAll("#modeBar button").forEach((b) => (b.onclick = () => setManualMode(b.dataset.mode)));

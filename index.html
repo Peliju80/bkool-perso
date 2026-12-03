@@ -119,7 +119,25 @@
   <dialog id="summary">
     <h2>Séance terminée</h2>
     <div id="sumBody"></div>
-    <div class="row"><button id="sumClose" class="primary" type="button">OK</button></div>
+    <div class="row">
+      <button id="sumStrava" class="strava big2" type="button">Exporter pour Strava</button>
+      <button id="sumClose" class="primary" type="button">OK</button>
+    </div>
+  </dialog>
+
+  <dialog id="stravaDlg">
+    <h2>Fichier prêt pour Strava</h2>
+    <p>Le fichier <b id="stravaFile"></b> est dans les <b>Téléchargements</b> du téléphone.</p>
+    <ol class="steps">
+      <li>Appuie sur « Ouvrir l'import Strava » ci-dessous.</li>
+      <li>Si Strava te renvoie vers son appli : menu Chrome <b>⋮</b> → coche <b>« Version pour ordinateur »</b>.</li>
+      <li><b>Choisir des fichiers</b> → Téléchargements → le fichier <code>bkool-….tcx</code>.</li>
+      <li>Strava crée la sortie avec watts, cadence et distance. Tu peux la renommer et cocher « home trainer ».</li>
+    </ol>
+    <div class="row">
+      <a class="btn strava" href="https://www.strava.com/upload/select" target="_blank" rel="noopener">Ouvrir l'import Strava</a>
+      <button id="stravaClose" class="quiet" type="button">Fermer</button>
+    </div>
   </dialog>
 
   <div id="toast" class="toast" hidden></div>
