@@ -1,0 +1,4 @@
+apk_origine/
+_analyse/
+.playwright-cli/
+node_modules/

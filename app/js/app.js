@@ -1,0 +1,694 @@
+import { orderFor, levelToSlope } from "./protocol.js";
+import { bluetoothAvailable, connectBike, demoBike } from "./ble.js";
+import {
+  PRESET_WORKOUTS, PRESET_ROUTES, randomRoute, workoutDuration, routeLength, routeClimb,
+  stepAt, segAt, speedFrom, fmtTime,
+} from "./plans.js";
+
+const $ = (id) => document.getElementById(id);
+const fmt1 = (n) => n.toFixed(1).replace(".", ",");
+const fmt2 = (n) => n.toFixed(2).replace(".", ",");
+
+// ---------- Mémoire du téléphone ----------
+const store = {
+  get(k, d) { try { return JSON.parse(localStorage.getItem("bk." + k)) ?? d; } catch { return d; } },
+  set(k, v) { localStorage.setItem("bk." + k, JSON.stringify(v)); },
+};
+const settings = Object.assign({ weight: 75, sound: true }, store.get("settings", {}));
+const saveSettings = () => store.set("settings", settings);
+let customWorkouts = store.get("workouts", []);
+let customRoutes = store.get("routes", []);
+
+// ---------- Réglage manuel ----------
+const MODES = {
+  level: { min: 1, max: 20, step: 1, start: 5 },
+  erg: { min: 50, max: 600, step: 10, start: 120 },
+  res: { min: 0, max: 100, step: 5, start: 30 },
+};
+const manual = { mode: "level", values: { level: 5, erg: 120, res: 30 } };
+
+function describe(s) {
+  if (s.mode === "erg") return { val: Math.round(s.value), lbl: "watts visés" };
+  if (s.mode === "res") return { val: Math.round(s.value), lbl: "% de résistance" };
+  if (s.mode === "slope") return { val: fmt1(s.value), lbl: "% de pente" };
+  return { val: s.value, lbl: `niveau · pente ${levelToSlope(s.value)} %` };
+}
+
+// ---------- État ----------
+let bike = null;
+let current = { mode: "level", value: 5 }; // ce qui est envoyé au vélo
+let live = { watts: 0, cadence: null };
+const session = {
+  kind: "libre", // libre | seance | parcours
+  running: false,
+  started: false,
+  elapsed: 0,
+  distance: 0,
+  speed: 0,
+  energy: 0,
+  wSum: 0, wN: 0, wMax: 0, cSum: 0, cN: 0,
+  plan: null,
+  adj: 0, // séance : réglage +/- ; parcours : difficulté
+  lastIndex: -1,
+  finished: false,
+};
+
+// ---------- Sons, vibrations, écran allumé ----------
+let audio;
+function beep(freq = 880, ms = 140) {
+  if (!settings.sound) return;
+  try {
+    audio ??= new AudioContext();
+    const o = audio.createOscillator();
+    const g = audio.createGain();
+    o.frequency.value = freq;
+    g.gain.value = 0.15;
+    o.connect(g).connect(audio.destination);
+    o.start();
+    o.stop(audio.currentTime + ms / 1000);
+  } catch { /* pas de son */ }
+}
+const buzz = (p) => navigator.vibrate?.(p);
+let wakeLock = null;
+async function keepAwake(on) {
+  try {
+    if (on && !wakeLock && "wakeLock" in navigator) wakeLock = await navigator.wakeLock.request("screen");
+    if (!on && wakeLock) { await wakeLock.release(); wakeLock = null; }
+  } catch { /* refusé */ }
+}
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "visible" && session.running) { wakeLock = null; keepAwake(true); }
+});
+function toast(msg, ms = 2500) {
+  const t = $("toast");
+  t.textContent = msg;
+  t.hidden = false;
+  clearTimeout(toast.id);
+  toast.id = setTimeout(() => (t.hidden = true), ms);
+}
+
+// ---------- Envoi au vélo ----------
+function apply(setting) {
+  current = { ...setting };
+  bike?.send(orderFor(current), current);
+  renderDial();
+}
+
+// ---------- Connexion ----------
+function setChip(state, text) {
+  const c = $("linkBtn");
+  c.className = "chip " + state;
+  $("linkTxt").textContent = text;
+}
+async function onConnectClick() {
+  if (bike) {
+    if (!confirm(`Déconnecter ${bike.name} ? Le vélo repassera sur plat.`)) return;
+    await bike.disconnect();
+    bike = null;
+    setChip("", "Connecter le vélo");
+    return;
+  }
+  if (!bluetoothAvailable()) {
+    toast("Bluetooth web indisponible : ouvre l'appli dans Chrome sur Android.", 5000);
+    return;
+  }
+  setChip("", "Recherche…");
+  try {
+    attach(await connectBike());
+  } catch (e) {
+    setChip("", "Connecter le vélo");
+    if (e?.name !== "NotFoundError") toast("Connexion impossible : " + (e?.message || e), 5000);
+  }
+}
+function attach(b) {
+  bike = b;
+  setChip(b.demo ? "demo" : "ok", b.name);
+  b.onData((d) => { live = d; });
+  b.onLink((s) => {
+    $("lostBanner").hidden = s !== "lost";
+    setChip(s === "lost" ? "lost" : b.demo ? "demo" : "ok", b.name);
+    if (s === "back") toast("Vélo reconnecté");
+  });
+  apply(current);
+}
+
+// ---------- Programmes (séance / parcours) ----------
+function programSetting() {
+  const p = session.plan;
+  if (session.kind === "seance") {
+    const st = stepAt(p, session.elapsed);
+    if (!st) return null;
+    const { mode, value } = st.step;
+    let v = value;
+    if (mode === "erg") v = Math.round((value * (1 + 0.05 * session.adj)) / 5) * 5;
+    if (mode === "level") v = Math.min(20, Math.max(1, value + session.adj));
+    if (mode === "res") v = Math.min(100, Math.max(0, value + 5 * session.adj));
+    return { mode, value: v };
+  }
+  if (session.kind === "parcours") {
+    const sg = segAt(p, session.distance);
+    if (!sg) return null;
+    return { mode: "slope", value: Math.round(sg.seg.pct * session.adj) / 100 };
+  }
+  return null;
+}
+
+function startProgram(kind, plan) {
+  if (session.started && !confirm("Arrêter l'entraînement en cours et lancer celui-ci ?")) return;
+  if (session.started) finish(false);
+  resetSession();
+  session.kind = kind;
+  session.plan = plan;
+  session.adj = kind === "parcours" ? Number($("diff").value) : 0;
+  session.lastIndex = -1;
+  const s = programSetting();
+  if (s) apply(s);
+  $("modeBar").hidden = true;
+  $("progInfo").hidden = false;
+  start();
+  window.scrollTo({ top: 0, behavior: "smooth" });
+}
+
+function tickProgram() {
+  if (session.kind === "libre" || session.finished) return;
+  const p = session.plan;
+  const pos = session.kind === "seance" ? stepAt(p, session.elapsed) : segAt(p, session.distance);
+  if (!pos) {
+    session.finished = true;
+    beep(660, 600); buzz([300, 100, 300]);
+    toast(session.kind === "seance" ? "Séance terminée ! Bravo." : "Arrivée ! Bravo.", 4000);
+    apply({ mode: "level", value: 1 });
+    $("progNow").textContent = "Terminé — pédale tranquille";
+    $("progLeft").textContent = "";
+    $("progNext").textContent = "Appuie sur « Terminer » pour enregistrer";
+    return;
+  }
+  if (pos.index !== session.lastIndex) {
+    if (session.lastIndex !== -1) { beep(1040, 220); buzz(200); }
+    session.lastIndex = pos.index;
+    apply(programSetting());
+  }
+  // Bips d'annonce 3-2-1 avant le changement d'étape (séances)
+  if (session.kind === "seance") {
+    const left = Math.ceil(pos.end - session.elapsed);
+    if (left <= 3 && left >= 1 && left !== tickProgram.lastBeep) { tickProgram.lastBeep = left; beep(660, 90); }
+    if (left > 3) tickProgram.lastBeep = null;
+  }
+  renderProgram(pos);
+}
+
+function stepText(st) {
+  if (!st) return "fin";
+  const d = describe(st);
+  return `${d.val} ${st.mode === "erg" ? "W" : st.mode === "level" ? "(niveau)" : "%"}`;
+}
+
+function renderProgram(pos) {
+  const p = session.plan;
+  if (session.kind === "seance") {
+    const cur = programSetting();
+    $("progNow").textContent = `Étape ${pos.index + 1}/${p.steps.length} · ${stepText(cur)}`;
+    $("progLeft").textContent = fmtTime(pos.end - session.elapsed);
+    const nx = p.steps[pos.index + 1];
+    $("progNext").textContent = nx ? `Ensuite : ${stepText(nx)} pendant ${fmtTime(nx.sec)}` : "Dernière étape";
+    $("progTotal").textContent = `reste ${fmtTime(workoutDuration(p) - session.elapsed)}`;
+    drawWorkout($("wChart"), p, session.elapsed);
+  } else {
+    $("progNow").textContent = `Pente ${fmt1(pos.seg.pct)} % (difficulté ${session.adj} %)`;
+    $("progLeft").textContent = `${Math.round(pos.end - session.distance)} m`;
+    const nx = p.segs[pos.index + 1];
+    $("progNext").textContent = nx ? `Ensuite : ${fmt1(nx.pct)} % sur ${nx.m} m` : "Dernier tronçon";
+    $("progTotal").textContent = `reste ${fmt2((routeLength(p) - session.distance) / 1000)} km`;
+    drawRoute($("rChart"), p, session.distance);
+  }
+}
+
+// ---------- Session (chrono, distance, énergie) ----------
+function resetSession() {
+  Object.assign(session, {
+    kind: "libre", running: false, started: false, elapsed: 0, distance: 0, speed: 0, energy: 0,
+    wSum: 0, wN: 0, wMax: 0, cSum: 0, cN: 0, plan: null, adj: 0, lastIndex: -1, finished: false,
+  });
+}
+function start() {
+  session.started = true;
+  session.running = true;
+  keepAwake(true);
+  if (!bike) toast("Pense à connecter le vélo (en haut à droite)", 3500);
+  renderButtons();
+}
+function togglePause() {
+  if (!session.started) {
+    resetSession();
+    session.kind = "libre";
+    start();
+    return;
+  }
+  session.running = !session.running;
+  keepAwake(session.running);
+  renderButtons();
+}
+function finish(showSummary = true) {
+  const s = { ...session };
+  if (showSummary && s.elapsed >= 60) saveHistory(s);
+  if (showSummary) showSum(s);
+  resetSession();
+  keepAwake(false);
+  $("modeBar").hidden = false;
+  $("progInfo").hidden = true;
+  setManualMode(manual.mode);
+  renderButtons();
+  renderWorkoutPick();
+  renderRoutePick();
+}
+
+let lastTick = performance.now();
+function tick() {
+  const now = performance.now();
+  const dt = Math.min(2, (now - lastTick) / 1000);
+  lastTick = now;
+  if (session.running) {
+    session.elapsed += dt;
+    const w = live.watts || 0;
+    session.energy += w * dt;
+    session.wSum += w * dt;
+    session.wN += dt;
+    session.wMax = Math.max(session.wMax, w);
+    if (live.cadence > 0) { session.cSum += live.cadence * dt; session.cN += dt; }
+    let slope = 0;
+    if (current.mode === "slope") slope = session.kind === "parcours" ? segAt(session.plan, session.distance)?.seg.pct ?? 0 : current.value;
+    else if (current.mode === "level") slope = levelToSlope(current.value);
+    const target = live.cadence === 0 && w === 0 ? 0 : speedFrom(w, slope, settings.weight + 10);
+    session.speed += (target - session.speed) * Math.min(1, dt / 2.5);
+    session.distance += session.speed * dt;
+    tickProgram();
+  }
+  renderMetrics();
+}
+setInterval(tick, 250);
+
+// ---------- Affichage ----------
+function renderMetrics() {
+  $("mWatts").textContent = Math.round(live.watts || 0);
+  $("mCad").textContent = live.cadence == null ? "–" : live.cadence;
+  $("mSpeed").textContent = fmt1(session.speed * 3.6);
+  $("mTime").textContent = fmtTime(session.elapsed);
+  $("mDist").textContent = fmt2(session.distance / 1000);
+  document.body.classList.toggle("paused", session.started && !session.running);
+}
+function renderDial() {
+  const d = describe(current);
+  $("setVal").textContent = d.val;
+  $("setLbl").textContent = d.lbl;
+  if (session.kind === "libre") {
+    const m = MODES[current.mode];
+    $("minus").disabled = !m || current.value <= m.min;
+    $("plus").disabled = !m || current.value >= m.max;
+  } else {
+    $("minus").disabled = $("plus").disabled = session.finished;
+  }
+}
+function renderButtons() {
+  $("startBtn").textContent = !session.started ? "Démarrer" : session.running ? "Pause" : "Reprendre";
+  $("stopBtn").hidden = !session.started;
+}
+function setManualMode(mode) {
+  manual.mode = mode;
+  document.querySelectorAll("#modeBar button").forEach((b) => b.classList.toggle("on", b.dataset.mode === mode));
+  apply({ mode, value: manual.values[mode] });
+}
+function press(dir) {
+  if (session.kind === "libre") {
+    const m = MODES[manual.mode];
+    const v = Math.min(m.max, Math.max(m.min, manual.values[manual.mode] + dir * m.step));
+    manual.values[manual.mode] = v;
+    apply({ mode: manual.mode, value: v });
+  } else if (session.kind === "seance") {
+    session.adj = Math.max(-10, Math.min(10, session.adj + dir));
+    const s = programSetting();
+    if (s) apply(s);
+    toast(session.adj === 0 ? "Séance telle que prévue" : `Séance ${session.adj > 0 ? "+" : ""}${session.adj * 5} % (ERG) / ${session.adj > 0 ? "+" : ""}${session.adj} niveau`);
+  } else {
+    session.adj = Math.max(10, Math.min(150, session.adj + dir * 10));
+    $("diff").value = session.adj;
+    $("diffVal").textContent = session.adj + " %";
+    const s = programSetting();
+    if (s) apply(s);
+    toast(`Difficulté ${session.adj} %`);
+  }
+}
+
+// ---------- Graphiques ----------
+const NS = "http://www.w3.org/2000/svg";
+function el(tag, attrs) {
+  const e = document.createElementNS(NS, tag);
+  for (const k in attrs) e.setAttribute(k, attrs[k]);
+  return e;
+}
+const effort = (st) => (st.mode === "erg" ? st.value : st.mode === "level" ? 60 + st.value * 14 : 40 + st.value * 2.6);
+function zoneColor(w) {
+  if (w < 120) return "#5b8def";
+  if (w < 160) return "#3ecf8e";
+  if (w < 200) return "#ffd400";
+  if (w < 240) return "#ff9f1a";
+  return "#ff5a4f";
+}
+function drawWorkout(svg, w, t = -1) {
+  svg.replaceChildren();
+  const total = workoutDuration(w) || 1;
+  const max = Math.max(...w.steps.map(effort), 150) * 1.1;
+  let x = 0;
+  for (const st of w.steps) {
+    const wd = (st.sec / total) * 600;
+    const h = (effort(st) / max) * 150;
+    svg.append(el("rect", { x, y: 160 - h, width: Math.max(0.5, wd - 0.6), height: h, fill: zoneColor(effort(st)) }));
+    x += wd;
+  }
+  if (t >= 0) {
+    const cx = Math.min(600, (t / total) * 600);
+    svg.append(el("rect", { x: 0, y: 0, width: cx, height: 160, fill: "rgba(0,0,0,.45)" }));
+    svg.append(el("line", { x1: cx, x2: cx, y1: 0, y2: 160, stroke: "#fff", "stroke-width": 3 }));
+  }
+}
+function drawRoute(svg, r, d = -1) {
+  svg.replaceChildren();
+  const pts = [[0, 0]];
+  let dist = 0, alt = 0;
+  for (const s of r.segs) { dist += s.m; alt += (s.m * s.pct) / 100; pts.push([dist, alt]); }
+  const minA = Math.min(...pts.map((p) => p[1]));
+  const maxA = Math.max(...pts.map((p) => p[1]), minA + 30);
+  const X = (m) => (m / dist) * 600;
+  const Y = (a) => 150 - ((a - minA) / (maxA - minA)) * 130;
+  for (let i = 1; i < pts.length; i++) {
+    const [d0, a0] = pts[i - 1], [d1, a1] = pts[i];
+    const pct = r.segs[i - 1].pct;
+    const c = pct < 0 ? "#5b8def" : pct < 3 ? "#3ecf8e" : pct < 6 ? "#ffd400" : pct < 9 ? "#ff9f1a" : "#ff5a4f";
+    svg.append(el("polygon", { points: `${X(d0)},160 ${X(d0)},${Y(a0)} ${X(d1)},${Y(a1)} ${X(d1)},160`, fill: c }));
+  }
+  if (d >= 0) {
+    const cx = Math.min(600, X(d));
+    svg.append(el("rect", { x: 0, y: 0, width: cx, height: 160, fill: "rgba(0,0,0,.45)" }));
+    svg.append(el("line", { x1: cx, x2: cx, y1: 0, y2: 160, stroke: "#fff", "stroke-width": 3 }));
+  }
+}
+
+// ---------- Séances ----------
+const allWorkouts = () => [...customWorkouts, ...PRESET_WORKOUTS];
+function renderWorkoutPick(keepId) {
+  const sel = $("wSelect");
+  const id = keepId ?? sel.value;
+  sel.replaceChildren();
+  for (const w of allWorkouts()) {
+    const o = new Option((w.custom ? "★ " : "") + w.name, w.id);
+    sel.append(o);
+  }
+  if (id && allWorkouts().some((w) => w.id === id)) sel.value = id;
+  const w = selectedWorkout();
+  if (!w) return;
+  if (!(session.kind === "seance" && session.plan?.id === w.id)) drawWorkout($("wChart"), w);
+  const ergs = w.steps.filter((s) => s.mode === "erg");
+  const avg = ergs.length ? Math.round(ergs.reduce((a, s) => a + s.value * s.sec, 0) / ergs.reduce((a, s) => a + s.sec, 0)) : null;
+  $("wInfo").textContent = `${fmtTime(workoutDuration(w))} · ${w.steps.length} étapes${avg ? ` · ${avg} W en moyenne` : ""}. Pendant la séance, − / + rend tout plus facile ou plus dur.`;
+}
+const selectedWorkout = () => allWorkouts().find((w) => w.id === $("wSelect").value);
+
+function parseDur(txt) {
+  const m = String(txt).trim().match(/^(\d+)(?::(\d{1,2}))?$/);
+  return m ? Number(m[1]) * 60 + Number(m[2] || 0) : NaN;
+}
+function openWorkoutEditor(base) {
+  const ed = $("wEditor");
+  const w = structuredClone(base);
+  const isOwn = base.custom;
+  if (!isOwn) { w.id = "c" + Date.now(); w.name = base.steps.length ? base.name + " (copie)" : "Ma séance"; w.custom = true; }
+  ed.hidden = false;
+  const draw = () => {
+    ed.replaceChildren();
+    const name = Object.assign(document.createElement("input"), { type: "text", value: w.name });
+    name.oninput = () => (w.name = name.value);
+    ed.append(name);
+    const head = document.createElement("div");
+    head.className = "erow w head";
+    head.innerHTML = "<span>durée m:ss</span><span>type</span><span>valeur</span><span></span>";
+    ed.append(head);
+    w.steps.forEach((st, i) => {
+      const row = document.createElement("div");
+      row.className = "erow w";
+      const dur = Object.assign(document.createElement("input"), { type: "text", value: fmtTime(st.sec), inputMode: "numeric" });
+      dur.onchange = () => { const s = parseDur(dur.value); if (s > 0) st.sec = s; dur.value = fmtTime(st.sec); };
+      const mode = document.createElement("select");
+      [["erg", "Watts"], ["level", "Niveau"], ["res", "Résist. %"]].forEach(([v, t]) => mode.append(new Option(t, v)));
+      mode.value = st.mode;
+      mode.onchange = () => { st.mode = mode.value; st.value = MODES[st.mode].start; draw(); };
+      const val = Object.assign(document.createElement("input"), { type: "number", value: st.value, min: MODES[st.mode].min, max: MODES[st.mode].max, step: MODES[st.mode].step });
+      val.onchange = () => { const v = Number(val.value); st.value = Math.min(MODES[st.mode].max, Math.max(MODES[st.mode].min, v)); val.value = st.value; };
+      const del = Object.assign(document.createElement("button"), { type: "button", textContent: "✕", className: "quiet" });
+      del.onclick = () => { w.steps.splice(i, 1); draw(); };
+      row.append(dur, mode, val, del);
+      ed.append(row);
+    });
+    const bar = document.createElement("div");
+    bar.className = "row";
+    const add = Object.assign(document.createElement("button"), { type: "button", textContent: "+ Étape", className: "quiet" });
+    add.onclick = () => { const last = w.steps.at(-1); w.steps.push(last ? { ...last } : { sec: 300, mode: "erg", value: 120 }); draw(); };
+    const save = Object.assign(document.createElement("button"), { type: "button", textContent: "Enregistrer", className: "primary" });
+    save.onclick = () => {
+      if (!w.steps.length) return toast("Ajoute au moins une étape");
+      customWorkouts = customWorkouts.filter((x) => x.id !== w.id);
+      customWorkouts.unshift(w);
+      store.set("workouts", customWorkouts);
+      ed.hidden = true;
+      renderWorkoutPick(w.id);
+      toast("Séance enregistrée");
+    };
+    const cancel = Object.assign(document.createElement("button"), { type: "button", textContent: "Annuler", className: "quiet" });
+    cancel.onclick = () => { ed.hidden = true; };
+    bar.append(add, save, cancel);
+    if (isOwn) {
+      const rm = Object.assign(document.createElement("button"), { type: "button", textContent: "Supprimer", className: "danger" });
+      rm.onclick = () => {
+        if (!confirm("Supprimer cette séance ?")) return;
+        customWorkouts = customWorkouts.filter((x) => x.id !== w.id);
+        store.set("workouts", customWorkouts);
+        ed.hidden = true;
+        renderWorkoutPick();
+      };
+      bar.append(rm);
+    }
+    ed.append(bar);
+  };
+  draw();
+}
+
+// ---------- Parcours ----------
+let extraRoutes = [];
+const allRoutes = () => [...extraRoutes, ...customRoutes, ...PRESET_ROUTES];
+const selectedRoute = () => allRoutes().find((r) => r.id === $("rSelect").value);
+function renderRoutePick(keepId) {
+  const sel = $("rSelect");
+  const id = keepId ?? sel.value;
+  sel.replaceChildren();
+  for (const r of allRoutes()) sel.append(new Option((r.custom ? "★ " : "") + r.name, r.id));
+  if (id && allRoutes().some((r) => r.id === id)) sel.value = id;
+  const r = selectedRoute();
+  if (!r) return;
+  if (!(session.kind === "parcours" && session.plan?.id === r.id)) drawRoute($("rChart"), r);
+  const maxPct = Math.max(...r.segs.map((s) => s.pct));
+  $("rInfo").textContent = `${fmt1(routeLength(r) / 1000)} km · ${routeClimb(r)} m de dénivelé + · pente max ${fmt1(maxPct)} %. Pendant le parcours, − / + change la difficulté.`;
+}
+function openRouteEditor(base) {
+  const ed = $("rEditor");
+  const r = structuredClone(base);
+  const isOwn = base.custom;
+  if (!isOwn) { r.id = "r" + Date.now(); r.name = base.segs.length ? base.name + " (copie)" : "Mon parcours"; r.custom = true; }
+  ed.hidden = false;
+  const draw = () => {
+    ed.replaceChildren();
+    const name = Object.assign(document.createElement("input"), { type: "text", value: r.name });
+    name.oninput = () => (r.name = name.value);
+    ed.append(name);
+    const head = document.createElement("div");
+    head.className = "erow r head";
+    head.innerHTML = "<span>distance (m)</span><span>pente (%)</span><span></span>";
+    ed.append(head);
+    r.segs.forEach((s, i) => {
+      const row = document.createElement("div");
+      row.className = "erow r";
+      const m = Object.assign(document.createElement("input"), { type: "number", value: s.m, min: 50, step: 50 });
+      m.onchange = () => { s.m = Math.max(50, Number(m.value) || 50); m.value = s.m; };
+      const p = Object.assign(document.createElement("input"), { type: "number", value: s.pct, min: -15, max: 20, step: 0.5 });
+      p.onchange = () => { s.pct = Math.max(-15, Math.min(20, Number(p.value) || 0)); p.value = s.pct; };
+      const del = Object.assign(document.createElement("button"), { type: "button", textContent: "✕", className: "quiet" });
+      del.onclick = () => { r.segs.splice(i, 1); draw(); };
+      row.append(m, p, del);
+      ed.append(row);
+    });
+    const bar = document.createElement("div");
+    bar.className = "row";
+    const add = Object.assign(document.createElement("button"), { type: "button", textContent: "+ Tronçon", className: "quiet" });
+    add.onclick = () => { r.segs.push({ m: 1000, pct: r.segs.at(-1)?.pct ?? 2 }); draw(); };
+    const save = Object.assign(document.createElement("button"), { type: "button", textContent: "Enregistrer", className: "primary" });
+    save.onclick = () => {
+      if (!r.segs.length) return toast("Ajoute au moins un tronçon");
+      customRoutes = customRoutes.filter((x) => x.id !== r.id);
+      customRoutes.unshift(r);
+      store.set("routes", customRoutes);
+      ed.hidden = true;
+      renderRoutePick(r.id);
+      toast("Parcours enregistré");
+    };
+    const cancel = Object.assign(document.createElement("button"), { type: "button", textContent: "Annuler", className: "quiet" });
+    cancel.onclick = () => { ed.hidden = true; };
+    bar.append(add, save, cancel);
+    if (isOwn) {
+      const rm = Object.assign(document.createElement("button"), { type: "button", textContent: "Supprimer", className: "danger" });
+      rm.onclick = () => {
+        if (!confirm("Supprimer ce parcours ?")) return;
+        customRoutes = customRoutes.filter((x) => x.id !== r.id);
+        store.set("routes", customRoutes);
+        ed.hidden = true;
+        renderRoutePick();
+      };
+      bar.append(rm);
+    }
+    ed.append(bar);
+  };
+  draw();
+}
+
+// ---------- Bilan ----------
+function summaryOf(s) {
+  return {
+    date: new Date().toISOString(),
+    kind: s.kind,
+    name: s.plan?.name ?? "Sortie libre",
+    sec: Math.round(s.elapsed),
+    km: s.distance / 1000,
+    avgW: s.wN ? Math.round(s.wSum / s.wN) : 0,
+    maxW: Math.round(s.wMax),
+    avgC: s.cN ? Math.round(s.cSum / s.cN) : 0,
+    kj: Math.round(s.energy / 1000),
+  };
+}
+function saveHistory(s) {
+  const h = store.get("history", []);
+  h.unshift(summaryOf(s));
+  store.set("history", h.slice(0, 200));
+  renderHistory();
+}
+function showSum(s) {
+  const x = summaryOf(s);
+  $("sumBody").innerHTML = `<p>${x.name}</p><div class="sumgrid">
+    <div><b>${fmtTime(x.sec)}</b><small>durée</small></div>
+    <div><b>${fmt2(x.km)}</b><small>km (estimés)</small></div>
+    <div><b>${x.avgW}</b><small>W moyens</small></div>
+    <div><b>${x.maxW}</b><small>W max</small></div>
+    <div><b>${x.avgC || "–"}</b><small>tr/min moyens</small></div>
+    <div><b>${x.kj}</b><small>kJ (≈ kcal)</small></div></div>
+    ${x.sec < 60 ? '<p class="hint">Moins d\'une minute : non enregistrée.</p>' : ""}`;
+  $("summary").showModal();
+}
+function renderHistory() {
+  const h = store.get("history", []);
+  const box = $("history");
+  box.replaceChildren();
+  if (!h.length) { box.innerHTML = '<p class="hint">Aucun entraînement enregistré pour l\'instant.</p>'; return; }
+  const week = h.filter((x) => Date.now() - new Date(x.date) < 7 * 864e5);
+  const p = document.createElement("p");
+  p.className = "hint";
+  p.textContent = `7 derniers jours : ${week.length} sortie(s), ${fmtTime(week.reduce((a, x) => a + x.sec, 0))}, ${week.reduce((a, x) => a + x.kj, 0)} kJ.`;
+  box.append(p);
+  for (const x of h.slice(0, 30)) {
+    const d = document.createElement("div");
+    d.className = "hist";
+    const date = new Date(x.date).toLocaleString("fr-FR", { weekday: "short", day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
+    d.innerHTML = `<div class="t"></div><div class="d"></div>`;
+    d.firstChild.textContent = `${x.name} — ${fmtTime(x.sec)}`;
+    d.lastChild.textContent = `${date} · ${x.avgW} W moy · ${x.maxW} W max · ${fmt1(x.km)} km · ${x.kj} kJ`;
+    box.append(d);
+  }
+}
+
+// ---------- Minuteur ----------
+const cd = { total: 600, left: 600, running: false, id: null };
+function renderCd() { $("cdShow").textContent = fmtTime(cd.left); $("cdStart").textContent = cd.running ? "Pause" : cd.left < cd.total ? "Reprendre" : "Lancer le minuteur"; }
+function cdTick() {
+  cd.left = Math.max(0, cd.left - 1);
+  if (cd.left <= 3 && cd.left > 0) beep(660, 90);
+  if (cd.left === 0) {
+    clearInterval(cd.id); cd.running = false;
+    beep(880, 700); buzz([400, 150, 400, 150, 400]);
+    toast("⏰ Minuteur terminé", 5000);
+  }
+  renderCd();
+}
+
+// ---------- Branchements ----------
+$("linkBtn").onclick = onConnectClick;
+$("demoBtn").onclick = async () => {
+  if (bike) { await bike.disconnect(); }
+  attach(demoBike());
+  toast("Mode démo : un vélo simulé envoie des watts");
+};
+$("startBtn").onclick = togglePause;
+$("stopBtn").onclick = () => { if (confirm("Terminer l'entraînement ?")) finish(true); };
+$("sumClose").onclick = () => $("summary").close();
+$("minus").onclick = () => press(-1);
+$("plus").onclick = () => press(1);
+document.querySelectorAll("#modeBar button").forEach((b) => (b.onclick = () => setManualMode(b.dataset.mode)));
+document.querySelectorAll(".tabs button").forEach((b) => (b.onclick = () => {
+  document.querySelectorAll(".tabs button").forEach((x) => x.classList.toggle("on", x === b));
+  document.querySelectorAll(".panel").forEach((p) => (p.hidden = p.id !== "tab-" + b.dataset.tab));
+}));
+
+$("wSelect").onchange = () => { $("wEditor").hidden = true; renderWorkoutPick(); };
+$("wStart").onclick = () => { const w = selectedWorkout(); if (w) startProgram("seance", w); };
+$("wEdit").onclick = () => { const w = selectedWorkout(); if (w) openWorkoutEditor(w); };
+$("wNew").onclick = () => openWorkoutEditor({ name: "", steps: [{ sec: 300, mode: "erg", value: 100 }, { sec: 600, mode: "erg", value: 150 }, { sec: 300, mode: "erg", value: 100 }] });
+
+$("rSelect").onchange = () => { $("rEditor").hidden = true; renderRoutePick(); };
+$("rStart").onclick = () => { const r = selectedRoute(); if (r) startProgram("parcours", r); };
+$("rRandom").onclick = () => {
+  const r = randomRoute(10 + Math.round(Math.random() * 10), 6 + Math.round(Math.random() * 6));
+  r.id = "alea" + Date.now();
+  extraRoutes = [r];
+  renderRoutePick(r.id);
+};
+$("rNew").onclick = () => openRouteEditor({ name: "", segs: [{ m: 1000, pct: 0 }, { m: 2000, pct: 4 }, { m: 1000, pct: -2 }] });
+$("diff").oninput = () => {
+  $("diffVal").textContent = $("diff").value + " %";
+  if (session.kind === "parcours") { session.adj = Number($("diff").value); const s = programSetting(); if (s) apply(s); }
+};
+
+$("cdPresets").onclick = (e) => {
+  const m = Number(e.target.dataset.min);
+  if (!m) return;
+  document.querySelectorAll("#cdPresets button").forEach((b) => b.classList.toggle("on", b === e.target));
+  clearInterval(cd.id);
+  Object.assign(cd, { total: m * 60, left: m * 60, running: false });
+  renderCd();
+};
+$("cdStart").onclick = () => {
+  if (cd.left === 0) cd.left = cd.total;
+  cd.running = !cd.running;
+  clearInterval(cd.id);
+  if (cd.running) cd.id = setInterval(cdTick, 1000);
+  renderCd();
+};
+$("cdReset").onclick = () => { clearInterval(cd.id); cd.running = false; cd.left = cd.total; renderCd(); };
+
+$("setWeight").value = settings.weight;
+$("setWeight").onchange = () => { settings.weight = Math.min(200, Math.max(30, Number($("setWeight").value) || 75)); $("setWeight").value = settings.weight; saveSettings(); };
+$("setSound").checked = settings.sound;
+$("setSound").onchange = () => { settings.sound = $("setSound").checked; saveSettings(); };
+
+window.addEventListener("beforeunload", (e) => { if (session.started) e.preventDefault(); });
+
+renderWorkoutPick();
+renderRoutePick();
+renderHistory();
+renderCd();
+renderButtons();
+renderDial();
+if (!bluetoothAvailable()) toast("Ouvre cette appli dans Chrome sur Android pour le Bluetooth.", 5000);
+if ("serviceWorker" in navigator && location.protocol === "https:") navigator.serviceWorker.register("sw.js");
