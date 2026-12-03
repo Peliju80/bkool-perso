@@ -1,0 +1,12 @@
+{
+  "name": "Bkool Perso",
+  "short_name": "Bkool",
+  "description": "Pilotage du Bkool Smart Bike : niveaux, watts, séances, parcours.",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#111214",
+  "theme_color": "#111214",
+  "icons": [{ "src": "icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any maskable" }]
+}
