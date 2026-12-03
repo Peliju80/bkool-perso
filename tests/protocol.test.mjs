@@ -19,3 +19,16 @@ assert.equal(stepAt(PRESET_WORKOUTS[0], 301).index, 1);
 assert.equal(stepAt(PRESET_WORKOUTS[0], 99999), null);
 assert.equal(segAt(PRESET_ROUTES[0], 2500).index, 1);
 console.log("OK : tous les tests passent");
+
+// --- Export Strava (TCX)
+import { buildTcx, tcxName } from "../app/js/tcx.js";
+const entry = { start: "2026-12-03T17:30:00.000Z", sec: 3, kj: 1, avgW: 150, avgC: 85, name: "Test <&>" };
+const xml = buildTcx(entry, [[0, 140, 84, 0, 8.1, 0], [1, 150, 85, 8, 8.2, 0], [2, 160, 86, 16, 8.3, 0]]);
+assert.ok(xml.startsWith('<?xml version="1.0" encoding="UTF-8"?>'));
+assert.equal((xml.match(/<Trackpoint>/g) || []).length, 3);
+assert.ok(xml.includes("<Time>2026-12-03T17:30:02Z</Time>"));
+assert.ok(xml.includes("<ns3:Watts>160</ns3:Watts>"));
+assert.ok(xml.includes("Test &lt;&amp;&gt;"));
+assert.ok(!xml.includes("HeartRateBpm"), "pas de FC sans ceinture");
+assert.match(tcxName(entry), /^bkool-2026-12-03-\d\dh30\.tcx$/);
+console.log("OK : export Strava");

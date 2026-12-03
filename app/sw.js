@@ -1,7 +1,7 @@
 // Garde l'appli en cache pour qu'elle s'ouvre même sans réseau.
-const CACHE = "bkool-perso-v1";
+const CACHE = "bkool-perso-v2";
 const FILES = ["./", "index.html", "style.css", "manifest.webmanifest", "icon.svg",
-  "js/app.js", "js/ble.js", "js/plans.js", "js/protocol.js"];
+  "js/app.js", "js/ble.js", "js/plans.js", "js/protocol.js", "js/tcx.js"];
 self.addEventListener("install", (e) => e.waitUntil(caches.open(CACHE).then((c) => c.addAll(FILES))));
 self.addEventListener("activate", (e) => e.waitUntil(
   caches.keys().then((ks) => Promise.all(ks.filter((k) => k !== CACHE).map((k) => caches.delete(k))))));
