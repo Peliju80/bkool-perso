@@ -19,11 +19,13 @@
 
   <section class="metrics" aria-live="off">
     <div class="power"><b id="mWatts">0</b><small>watts</small></div>
-    <div class="grid4">
+    <div class="grid3">
       <div><b id="mCad">–</b><small>tr/min</small></div>
       <div><b id="mSpeed">0,0</b><small>km/h</small></div>
       <div><b id="mTime">00:00</b><small>durée</small></div>
       <div><b id="mDist">0,00</b><small>km</small></div>
+      <div><b id="mKcal">0</b><small>kcal</small></div>
+      <div><b id="mSteps">0</b><small>≈ pas à pied</small></div>
     </div>
   </section>
 
@@ -46,6 +48,7 @@
       <button id="startBtn" class="primary" type="button">Démarrer</button>
       <button id="stopBtn" class="quiet" type="button" hidden>Terminer</button>
     </div>
+    <button id="pipBtn" class="quiet wide" type="button" hidden>Fenêtre flottante</button>
   </section>
 
   <nav class="tabs" role="tablist">
@@ -110,6 +113,8 @@
       <div id="history"></div>
       <h2>Réglages</h2>
       <label class="field">Ton poids (kg) <input id="setWeight" type="number" min="30" max="200" step="1"></label>
+      <label class="field">Ta taille (cm) <input id="setHeight" type="number" min="120" max="220" step="1"></label>
+      <p id="walkRef" class="hint"></p>
       <label class="field">Bips sonores <input id="setSound" type="checkbox"></label>
       <div class="row"><button id="demoBtn" class="quiet" type="button">Essayer sans vélo (démo)</button></div>
       <p class="hint">Le vélo apparaît sous le nom « BkoolFBike ». Ne jamais mettre à jour son firmware avec un outil Bkool/Zycle.</p>

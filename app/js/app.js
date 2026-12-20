@@ -5,9 +5,12 @@ import {
   stepAt, segAt, speedFrom, fmtTime,
 } from "./plans.js";
 import { buildTcx, tcxName } from "./tcx.js";
+import { kcalFromKj, walkKcal, stepsFromKcal, meanPoints, missingSeconds, repairEntry } from "./calc.js";
+import { pipAvailable, pipOpen, onPipChange, drawPip, togglePip } from "./pip.js";
 
 const $ = (id) => document.getElementById(id);
 const fmt1 = (n) => n.toFixed(1).replace(".", ",");
+const fmtInt = (n) => Math.round(n).toLocaleString("fr-FR");
 const fmt2 = (n) => n.toFixed(2).replace(".", ",");
 
 // ---------- Mémoire du téléphone ----------
@@ -15,7 +18,7 @@ const store = {
   get(k, d) { try { return JSON.parse(localStorage.getItem("bk." + k)) ?? d; } catch { return d; } },
   set(k, v) { localStorage.setItem("bk." + k, JSON.stringify(v)); },
 };
-const settings = Object.assign({ weight: 75, sound: true }, store.get("settings", {}));
+const settings = Object.assign({ weight: 75, height: 175, sound: true }, store.get("settings", {}));
 const saveSettings = () => store.set("settings", settings);
 let customWorkouts = store.get("workouts", []);
 let customRoutes = store.get("routes", []);
@@ -78,7 +81,9 @@ async function keepAwake(on) {
   } catch { /* refusé */ }
 }
 document.addEventListener("visibilitychange", () => {
-  if (document.visibilityState === "visible" && session.running) { wakeLock = null; keepAwake(true); }
+  if (document.visibilityState !== "visible") return;
+  tick(); // rattrape tout de suite le temps passé en arrière-plan
+  if (session.running) { wakeLock = null; keepAwake(true); }
 });
 function toast(msg, ms = 2500) {
   const t = $("toast");
@@ -124,9 +129,11 @@ async function onConnectClick() {
 function attach(b) {
   bike = b;
   setChip(b.demo ? "demo" : "ok", b.name);
-  b.onData((d) => { live = d; });
+  // Chaque mesure du vélo fait aussi avancer le chrono, même si Chrome ralentit les minuteries.
+  b.onData((d) => { tick(); live = d; });
   b.onLink((s) => {
     $("lostBanner").hidden = s !== "lost";
+    if (s === "lost") { tick(); live = { watts: 0, cadence: 0 }; }
     setChip(s === "lost" ? "lost" : b.demo ? "demo" : "ok", b.name);
     if (s === "back") toast("Vélo reconnecté");
   });
@@ -229,10 +236,11 @@ function resetSession() {
   Object.assign(session, {
     kind: "libre", running: false, started: false, elapsed: 0, distance: 0, speed: 0, energy: 0,
     wSum: 0, wN: 0, wMax: 0, cSum: 0, cN: 0, plan: null, adj: 0, lastIndex: -1, finished: false,
-    track: [], startedAt: 0, lastSample: -1,
+    track: [], startedAt: 0, lastSample: -1, estSec: 0,
   });
 }
 function start() {
+  tick();
   session.startedAt = Date.now();
   session.started = true;
   session.running = true;
@@ -247,11 +255,13 @@ function togglePause() {
     start();
     return;
   }
+  tick();
   session.running = !session.running;
   keepAwake(session.running);
   renderButtons();
 }
 function finish(showSummary = true) {
+  tick();
   const s = { ...session };
   const saved = showSummary && s.elapsed >= 60 ? saveHistory(s) : null;
   if (showSummary) showSum(s, saved);
@@ -265,39 +275,81 @@ function finish(showSummary = true) {
   renderRoutePick();
 }
 
-let lastTick = performance.now();
+// Le temps vient toujours de l'horloge du téléphone. Chrome Android ralentit puis gèle une page en
+// arrière-plan : au réveil, tout le temps écoulé est rattrapé, seconde par seconde.
+const GAP_SEC = 10; // au-delà, les watts n'ont pas été mesurés : on prend la moyenne de la dernière minute
+let lastTick = Date.now();
 function tick() {
-  const now = performance.now();
-  const dt = Math.min(2, (now - lastTick) / 1000);
+  const now = Date.now();
+  const dt = Math.max(0, (now - lastTick) / 1000);
   lastTick = now;
   if (session.running) {
-    session.elapsed += dt;
-    const w = live.watts || 0;
-    session.energy += w * dt;
-    session.wSum += w * dt;
-    session.wN += dt;
-    session.wMax = Math.max(session.wMax, w);
-    if (live.cadence > 0) { session.cSum += live.cadence * dt; session.cN += dt; }
-    let slope = 0;
-    if (current.mode === "slope") slope = session.kind === "parcours" ? segAt(session.plan, session.distance)?.seg.pct ?? 0 : current.value;
-    else if (current.mode === "level") slope = levelToSlope(current.value);
-    const target = live.cadence === 0 && w === 0 ? 0 : speedFrom(w, slope, settings.weight + 10);
-    session.speed += (target - session.speed) * Math.min(1, dt / 2.5);
-    session.distance += session.speed * dt;
-    // Un point par seconde de pédalage, horodaté à l'heure réelle (pour Strava)
-    const sec = Math.floor(session.elapsed);
-    if (sec > session.lastSample) {
-      session.lastSample = sec;
-      session.track.push([
-        Math.round((Date.now() - session.startedAt) / 1000), Math.round(w), live.cadence ?? 0,
-        Math.round(session.distance), Math.round(session.speed * 100) / 100, 0,
-      ]);
+    let m = live;
+    if (dt > GAP_SEC) {
+      m = meanPoints(session.track.slice(-60)) ?? live;
+      session.estSec += dt;
+    }
+    for (let left = dt; left > 0;) {
+      const step = Math.min(1, left);
+      left -= step;
+      advance(step, m, now - left * 1000);
     }
     tickProgram();
+    if (dt > 60) toast(`Appli endormie ${fmtTime(dt)} par Chrome : temps rattrapé. Ouvre la fenêtre flottante avant de partir.`, 7000);
   }
+  cdTick(now);
   renderMetrics();
+  if (pipOpen()) drawPip(pipData());
 }
-setInterval(tick, 250);
+function advance(dt, m, at) {
+  session.elapsed += dt;
+  const w = m.watts || 0;
+  session.energy += w * dt;
+  session.wSum += w * dt;
+  session.wN += dt;
+  session.wMax = Math.max(session.wMax, w);
+  if (m.cadence > 0) { session.cSum += m.cadence * dt; session.cN += dt; }
+  let slope = 0;
+  if (current.mode === "slope") slope = session.kind === "parcours" ? segAt(session.plan, session.distance)?.seg.pct ?? 0 : current.value;
+  else if (current.mode === "level") slope = levelToSlope(current.value);
+  const target = m.cadence === 0 && w === 0 ? 0 : speedFrom(w, slope, settings.weight + 10);
+  session.speed += (target - session.speed) * Math.min(1, dt / 2.5);
+  session.distance += session.speed * dt;
+  // Un point par seconde de pédalage, horodaté à l'heure réelle (pour Strava)
+  const sec = Math.floor(session.elapsed);
+  if (sec > session.lastSample) {
+    session.lastSample = sec;
+    session.track.push([
+      Math.round((at - session.startedAt) / 1000), Math.round(w), m.cadence ?? 0,
+      Math.round(session.distance), Math.round(session.speed * 100) / 100, 0,
+    ]);
+  }
+}
+
+// ---------- Fenêtre flottante ----------
+function pipData() {
+  const kcal = kcalFromKj(session.energy / 1000);
+  const d = {
+    main: fmtTime(session.elapsed),
+    label: !session.started ? "Chrono à l'arrêt" : session.running ? "Durée" : "En pause",
+    left: [String(Math.round(live.watts || 0)), "watts"],
+    right: [fmtInt(kcal), "kcal"],
+    foot: `${describe(current).val} ${describe(current).lbl}`,
+    paused: session.started && !session.running,
+  };
+  if (!$("lostBanner").hidden) d.foot = "Liaison perdue…";
+  else if (session.kind !== "libre" && !session.finished) d.foot = `${$("progNow").textContent} · ${$("progLeft").textContent}`;
+  else if (session.finished) d.foot = "Terminé !";
+  if (cd.running) {
+    if (session.started) d.foot = `Minuteur ${fmtTime(Math.ceil(cd.left))}`;
+    else Object.assign(d, { main: fmtTime(Math.ceil(cd.left)), label: "Minuteur" });
+  }
+  return d;
+}
+async function onPipClick() {
+  try { await togglePip(pipData()); }
+  catch (e) { toast("Fenêtre flottante refusée : " + (e?.message || e), 6000); }
+}
 
 // ---------- Affichage ----------
 function renderMetrics() {
@@ -306,6 +358,9 @@ function renderMetrics() {
   $("mSpeed").textContent = fmt1(session.speed * 3.6);
   $("mTime").textContent = fmtTime(session.elapsed);
   $("mDist").textContent = fmt2(session.distance / 1000);
+  const kcal = kcalFromKj(session.energy / 1000);
+  $("mKcal").textContent = fmtInt(kcal);
+  $("mSteps").textContent = fmtInt(toSteps(kcal));
   document.body.classList.toggle("paused", session.started && !session.running);
 }
 function renderDial() {
@@ -569,8 +624,22 @@ function openRouteEditor(base) {
 }
 
 // ---------- Bilan ----------
+const toSteps = (kcal) => Math.round(stepsFromKcal(kcal, settings.weight, settings.height) / 10) * 10;
+const walk10k = () => walkKcal(10000, settings.weight, settings.height);
+function renderWalkRef() {
+  $("walkRef").textContent = `Pour toi, 10 000 pas à pied ≈ ${fmtInt(walk10k())} kcal (${settings.weight} kg, ${settings.height} cm). Calories estimées, à 10-15 % près.`;
+}
+function walkCompare(x) {
+  const kcal = kcalFromKj(x.kj);
+  const pct = Math.round((kcal / walk10k()) * 100);
+  let txt = `≈ ${fmtInt(toSteps(kcal))} pas à pied, soit ${pct} % de 10 000 pas (${fmtInt(walk10k())} kcal).`;
+  if (pct < 100 && kcal >= 10) txt += ` Encore ${fmtTime((x.sec * (walk10k() - kcal)) / kcal)} à ce rythme pour les égaler.`;
+  return txt;
+}
 function summaryOf(s) {
   return {
+    v: 2, // durée calée sur l'horloge
+    estSec: Math.round(s.estSec || 0),
     id: "s" + (s.startedAt || Date.now()),
     start: new Date(s.startedAt || Date.now()).toISOString(),
     date: new Date().toISOString(),
@@ -632,7 +701,9 @@ function showSum(s, saved) {
     <div><b>${x.avgW}</b><small>W moyens</small></div>
     <div><b>${x.maxW}</b><small>W max</small></div>
     <div><b>${x.avgC || "–"}</b><small>tr/min moyens</small></div>
-    <div><b>${x.kj}</b><small>kJ (≈ kcal)</small></div></div>
+    <div><b>${fmtInt(kcalFromKj(x.kj))}</b><small>kcal</small></div></div>
+    <p>${walkCompare(x)}</p>
+    ${x.estSec > 60 ? `<p class="hint">Appli endormie pendant ${fmtTime(x.estSec)} : la durée est exacte, les watts et calories de ce passage sont estimés.</p>` : ""}
     ${x.sec < 60 ? '<p class="hint">Moins d\'une minute : non enregistrée.</p>' : ""}`;
   $("summary").showModal();
 }
@@ -644,7 +715,7 @@ function renderHistory() {
   const week = h.filter((x) => Date.now() - new Date(x.date) < 7 * 864e5);
   const p = document.createElement("p");
   p.className = "hint";
-  p.textContent = `7 derniers jours : ${week.length} sortie(s), ${fmtTime(week.reduce((a, x) => a + x.sec, 0))}, ${week.reduce((a, x) => a + x.kj, 0)} kJ.`;
+  p.textContent = `7 derniers jours : ${week.length} sortie(s), ${fmtTime(week.reduce((a, x) => a + x.sec, 0))}, ${fmtInt(kcalFromKj(week.reduce((a, x) => a + x.kj, 0)))} kcal.`;
   box.append(p);
   for (const x of h.slice(0, 30)) {
     const d = document.createElement("div");
@@ -652,24 +723,47 @@ function renderHistory() {
     const date = new Date(x.date).toLocaleString("fr-FR", { weekday: "short", day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
     d.innerHTML = `<div class="t"></div><div class="d"></div>`;
     d.firstChild.textContent = `${x.name} — ${fmtTime(x.sec)}`;
-    d.lastChild.textContent = `${date} · ${x.avgW} W moy · ${x.maxW} W max · ${fmt1(x.km)} km · ${x.kj} kJ`;
+    d.lastChild.textContent = `${date} · ${x.avgW} W moy · ${x.maxW} W max · ${fmt1(x.km)} km · ${fmtInt(kcalFromKj(x.kj))} kcal ≈ ${fmtInt(toSteps(kcalFromKj(x.kj)))} pas`;
     if (x.id && localStorage.getItem("bk.track." + x.id)) {
       const b = Object.assign(document.createElement("button"), { type: "button", className: "strava", textContent: "Strava ↗" });
       b.onclick = () => exportStrava(x);
       d.prepend(b);
     }
+    const missing = missingSeconds(x);
+    if (missing) {
+      const fix = document.createElement("div");
+      fix.className = "fix";
+      fix.textContent = `Entre le départ et la fin : ${fmtTime(x.sec + missing)} (${fmtTime(missing)} non comptées). `;
+      const b = Object.assign(document.createElement("button"), { type: "button", className: "quiet", textContent: "Corriger" });
+      b.onclick = () => fixEntry(x);
+      fix.append(b);
+      d.append(fix);
+    }
     box.append(d);
   }
 }
 
+// Sorties d'avant la correction du chrono : on retrouve la durée réelle (départ → fin).
+function fixEntry(x) {
+  if (!confirm(`Passer cette sortie à ${fmtTime(x.sec + missingSeconds(x))} ? Les pauses éventuelles seront comptées aussi. Watts et calories du temps manquant seront estimés.`)) return;
+  const r = repairEntry(x, getTrack(x));
+  try { localStorage.setItem("bk.track." + x.id, JSON.stringify(r.track)); }
+  catch { toast("Mémoire pleine : correction impossible", 4000); return; }
+  store.set("history", store.get("history", []).map((h) => (h.id === x.id ? r.entry : h)));
+  renderHistory();
+  toast("Sortie corrigée");
+}
+
 // ---------- Minuteur ----------
-const cd = { total: 600, left: 600, running: false, id: null };
-function renderCd() { $("cdShow").textContent = fmtTime(cd.left); $("cdStart").textContent = cd.running ? "Pause" : cd.left < cd.total ? "Reprendre" : "Lancer le minuteur"; }
-function cdTick() {
-  cd.left = Math.max(0, cd.left - 1);
-  if (cd.left <= 3 && cd.left > 0) beep(660, 90);
+const cd = { total: 600, left: 600, running: false, endAt: 0, lastBeep: null };
+function renderCd() { $("cdShow").textContent = fmtTime(Math.ceil(cd.left)); $("cdStart").textContent = cd.running ? "Pause" : cd.left < cd.total ? "Reprendre" : "Lancer le minuteur"; }
+function cdTick(now) {
+  if (!cd.running) return;
+  cd.left = Math.max(0, (cd.endAt - now) / 1000);
+  const s = Math.ceil(cd.left);
+  if (s <= 3 && s > 0 && s !== cd.lastBeep) { cd.lastBeep = s; beep(660, 90); }
   if (cd.left === 0) {
-    clearInterval(cd.id); cd.running = false;
+    cd.running = false;
     beep(880, 700); buzz([400, 150, 400, 150, 400]);
     toast("⏰ Minuteur terminé", 5000);
   }
@@ -718,28 +812,35 @@ $("cdPresets").onclick = (e) => {
   const m = Number(e.target.dataset.min);
   if (!m) return;
   document.querySelectorAll("#cdPresets button").forEach((b) => b.classList.toggle("on", b === e.target));
-  clearInterval(cd.id);
   Object.assign(cd, { total: m * 60, left: m * 60, running: false });
   renderCd();
 };
 $("cdStart").onclick = () => {
+  tick();
   if (cd.left === 0) cd.left = cd.total;
   cd.running = !cd.running;
-  clearInterval(cd.id);
-  if (cd.running) cd.id = setInterval(cdTick, 1000);
+  if (cd.running) { cd.endAt = Date.now() + cd.left * 1000; cd.lastBeep = null; }
   renderCd();
 };
-$("cdReset").onclick = () => { clearInterval(cd.id); cd.running = false; cd.left = cd.total; renderCd(); };
+$("cdReset").onclick = () => { cd.running = false; cd.left = cd.total; renderCd(); };
 
 $("setWeight").value = settings.weight;
-$("setWeight").onchange = () => { settings.weight = Math.min(200, Math.max(30, Number($("setWeight").value) || 75)); $("setWeight").value = settings.weight; saveSettings(); };
+$("setWeight").onchange = () => { settings.weight = Math.min(200, Math.max(30, Number($("setWeight").value) || 75)); $("setWeight").value = settings.weight; saveSettings(); renderWalkRef(); renderHistory(); };
+$("setHeight").value = settings.height;
+$("setHeight").onchange = () => { settings.height = Math.min(220, Math.max(120, Number($("setHeight").value) || 175)); $("setHeight").value = settings.height; saveSettings(); renderWalkRef(); renderHistory(); };
 $("setSound").checked = settings.sound;
 $("setSound").onchange = () => { settings.sound = $("setSound").checked; saveSettings(); };
 
 window.addEventListener("beforeunload", (e) => { if (session.started) e.preventDefault(); });
 
+$("pipBtn").hidden = !pipAvailable();
+$("pipBtn").onclick = onPipClick;
+onPipChange((open) => ($("pipBtn").textContent = open ? "Fermer la fenêtre flottante" : "Fenêtre flottante"));
+
+setInterval(tick, 250);
 renderWorkoutPick();
 renderRoutePick();
+renderWalkRef();
 renderHistory();
 renderCd();
 renderButtons();

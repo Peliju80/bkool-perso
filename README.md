@@ -5,6 +5,8 @@ depuis que les applis Bkool ne fonctionnent plus.
 
 - Niveaux 1-20 (pente simulée), mode ERG (watts fixes), résistance en %
 - Minuteur, séances à courbe de puissance (modifiables), parcours avec profil de pente
+- Chrono et minuteur calés sur l'horloge (temps rattrapé si Chrome endort l'appli), fenêtre flottante
+- Calories et équivalent en pas à pied (selon poids et taille)
 - Bilan des sorties, export Strava (fichier TCX : watts, cadence, distance), mode démo sans vélo
 
 Protocole : pages ANT+ FE-C de 8 octets écrites sur `f03ee002-4910-473c-be46-960948c2f59c`

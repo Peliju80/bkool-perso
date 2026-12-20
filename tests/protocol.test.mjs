@@ -32,3 +32,24 @@ assert.ok(xml.includes("Test &lt;&amp;&gt;"));
 assert.ok(!xml.includes("HeartRateBpm"), "pas de FC sans ceinture");
 assert.match(tcxName(entry), /^bkool-2026-12-03-\d\dh30\.tcx$/);
 console.log("OK : export Strava");
+
+// --- Calories, pas, réparation des sorties d'avant la correction du chrono
+import { kcalFromKj, walkKcal, stepsFromKcal, missingSeconds, repairEntry } from "../app/js/calc.js";
+assert.ok(Math.abs(kcalFromKj(300) - 299) < 1, "1 kJ aux pédales ≈ 1 kcal");
+const w10k = walkKcal(10000, 75, 175);
+assert.ok(w10k > 380 && w10k < 410, "10 000 pas à 75 kg ≈ 400 kcal : " + w10k);
+assert.equal(Math.round(stepsFromKcal(w10k / 2, 75, 175)), 5000);
+const t0 = Date.parse("2026-12-19T18:00:00Z");
+const old = { id: "s1", start: new Date(t0).toISOString(), date: new Date(t0 + 1800e3).toISOString(), sec: 600, km: 5, avgW: 150, avgC: 85, kj: 90 };
+const oldTrack = Array.from({ length: 600 }, (_, i) => [i < 300 ? i : i + 1200, 150, 85, i * 8, 8, 0]);
+assert.equal(missingSeconds(old), 1200);
+assert.equal(missingSeconds({ ...old, v: 2 }), 0);
+for (const tr of [oldTrack, null]) {
+  const fixed = repairEntry(old, tr);
+  assert.equal(fixed.entry.sec, 1800);
+  assert.equal(fixed.entry.avgW, 150);
+  assert.equal(fixed.entry.kj, 270);
+  assert.deepEqual(fixed.track.map((p) => p[0]), Array.from({ length: 1800 }, (_, i) => i));
+  assert.equal(missingSeconds(fixed.entry), 0);
+}
+console.log("OK : calories et réparation");
