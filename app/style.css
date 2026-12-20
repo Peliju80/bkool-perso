@@ -97,9 +97,12 @@ select, input[type=number], input[type=text] {
 .editor .head { color: var(--muted); font-size: 12px; }
 
 .hist { background: var(--card); border-radius: 12px; padding: 10px 12px; margin: 6px 0; }
+.hist { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; }
+.hist .open { flex: 1; min-width: 200px; text-align: left; padding: 0; background: none; }
+.hist .open span { display: block; }
 .hist .t { font-weight: 700; }
 .hist .d { color: var(--muted); font-size: 13px; }
-.hist .fix { clear: both; font-size: 13px; margin-top: 8px; color: var(--accent); }
+.hist .fix { flex-basis: 100%; font-size: 13px; margin-top: 8px; color: var(--accent); }
 .hist .fix button { padding: 6px 10px; margin-left: 4px; }
 
 dialog { background: var(--card); color: var(--text); border: 1px solid var(--line); border-radius: 16px; width: min(92vw, 420px); }
@@ -113,7 +116,47 @@ dialog::backdrop { background: rgba(0,0,0,.6); }
 /* Strava */
 .strava { background: #fc4c02; color: #fff; font-weight: 700; }
 .btn { display: inline-block; text-decoration: none; border-radius: 12px; padding: 12px 14px; }
-.hist .strava { float: right; padding: 6px 10px; font-size: 13px; margin-left: 8px; }
+.hist .strava { padding: 8px 10px; font-size: 13px; }
 .steps { padding-left: 20px; }
 .steps li { margin: 6px 0; }
 #summary .row, #stravaDlg .row { justify-content: flex-end; }
+
+/* Bilan : synchro, progrès, graphiques */
+.val .sethint { display: block; min-height: 1.35em; color: var(--text); font-size: 13px; }
+.syncline { display: flex; align-items: center; gap: 8px; font-size: 14px; color: var(--muted); margin: 10px 0; }
+.syncline span { flex: 1; }
+.syncline button { padding: 8px 12px; font-size: 14px; color: var(--text); }
+.syncline.ok .dot { background: var(--ok); }
+.syncline.busy .dot, .syncline.offline .dot { background: var(--accent); }
+.syncline.error .dot { background: var(--danger); }
+.syncline.error { color: var(--text); }
+.tiles { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
+@media (max-width: 560px) { .tiles { grid-template-columns: 1fr 1fr; } .tiles div:first-child { grid-column: 1 / -1; } }
+.tiles div { background: var(--card); border-radius: 12px; padding: 10px 12px; }
+.tiles small, .tiles span { display: block; color: var(--muted); font-size: 13px; }
+.tiles b { display: block; font-size: 28px; line-height: 1.25; }
+.msg { margin: 12px 0; }
+.charts { display: grid; gap: 10px; }
+figure { margin: 0; background: var(--card); border-radius: 12px; padding: 12px; min-width: 0; }
+figcaption { font-size: 14px; font-weight: 600; margin-bottom: 6px; }
+.plot { position: relative; min-height: 190px; }
+.plot svg { display: block; touch-action: pan-y; outline-offset: 2px; }
+.tip { position: absolute; top: -6px; pointer-events: none; background: #2e3138; border-radius: 8px; padding: 5px 9px; font-size: 12px; white-space: nowrap; max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
+.tip b { margin-right: 6px; font-size: 14px; }
+.tip span { color: #c9ccd2; }
+figure details { font-size: 13px; color: var(--muted); margin-top: 6px; }
+table { width: 100%; border-collapse: collapse; margin-top: 6px; }
+th, td { text-align: right; padding: 4px 6px; border-top: 1px solid var(--line); }
+th:first-child, td:first-child { text-align: left; }
+.steps a { color: var(--accent); }
+.wideDlg { width: min(94vw, 760px); }
+.wideDlg figure { background: var(--bg); margin-bottom: 10px; }
+#detailDlg .row { justify-content: flex-end; }
+
+/* PC : le bilan prend toute la place, les commandes du vélo reviennent dès qu'on roule ou change d'onglet */
+body.pc { max-width: 1080px; }
+.pc.analyse:not(.riding) .metrics, .pc.analyse:not(.riding) .control { display: none; }
+.pc .charts { grid-template-columns: repeat(auto-fit, minmax(400px, 1fr)); }
+.pc .wideDlg .sumgrid { grid-template-columns: repeat(6, 1fr); }
+.pc .phone { display: none; }
+.pc .field, .pc #token { max-width: 420px; }

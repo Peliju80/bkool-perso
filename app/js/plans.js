@@ -8,6 +8,7 @@ function repeat(n, blocks) {
   return out;
 }
 
+export const TEST_ID = "test20";
 export const PRESET_WORKOUTS = [
   {
     id: "decouverte",
@@ -46,7 +47,24 @@ export const PRESET_WORKOUTS = [
     name: "Escalier de niveaux — 27 min",
     steps: [3, 5, 7, 9, 11, 9, 7, 5, 3].map((l) => m(3, "level", l)),
   },
+  {
+    id: TEST_ID,
+    name: "Test 20 min — 35 min",
+    info: "10 min tranquille, puis 20 min le plus fort possible à allure régulière (règle avec − / +), puis 5 min de retour au calme. À la fin, les autres séances se règlent sur ton résultat.",
+    steps: [m(10, "level", 3), m(20, "level", 6), m(5, "level", 2)],
+  },
 ];
+
+// Les séances toutes faites sont écrites pour une puissance seuil de 210 W.
+const REF_FTP = 210;
+/** Séance adaptée à une puissance seuil (W) ; inchangée si elle est inconnue. */
+export function scaleWorkout(w, ftp) {
+  if (!ftp) return w;
+  return {
+    ...w,
+    steps: w.steps.map((s) => (s.mode === "erg" ? { ...s, value: Math.max(50, Math.round((s.value * ftp) / REF_FTP / 5) * 5) } : s)),
+  };
+}
 
 const seg = (km, pct) => ({ m: Math.round(km * 1000), pct });
 

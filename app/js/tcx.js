@@ -28,7 +28,7 @@ export function buildTcx(entry, track) {
 ${points}
 </Track>
 <Extensions><ns3:LX><ns3:AvgWatts>${entry.avgW}</ns3:AvgWatts></ns3:LX></Extensions></Lap>
-<Notes>${esc(entry.name)} — Bkool Smart Bike (home trainer)</Notes></Activity></Activities></TrainingCenterDatabase>
+<Notes>${esc(entry.name)}${entry.name.includes("home trainer") ? "" : " — home trainer Bkool"}</Notes></Activity></Activities></TrainingCenterDatabase>
 `;
 }
 
