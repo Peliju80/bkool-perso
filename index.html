@@ -41,7 +41,7 @@
     </div>
     <div class="dial">
       <button id="minus" class="big" type="button" aria-label="Moins dur">−</button>
-      <div class="val"><b id="setVal">5</b><small id="setLbl">niveau · pente 4 %</small></div>
+      <div class="val"><b id="setVal">5</b><small id="setLbl">niveau · pente 4 %</small><small id="setHint" class="sethint"></small></div>
       <button id="plus" class="big" type="button" aria-label="Plus dur">+</button>
     </div>
     <div class="actions">
@@ -109,20 +109,50 @@
     </section>
 
     <section id="tab-bilan" class="panel" hidden>
-      <h2>Bilan</h2>
+      <div id="syncLine" class="syncline off"><i class="dot"></i><span id="syncTxt"></span><button id="syncNow" class="quiet" type="button">Synchroniser</button></div>
+      <div id="progress" hidden>
+        <h2>Progrès</h2>
+        <div id="tiles" class="tiles"></div>
+        <p id="progMsg" class="msg"></p>
+        <div class="charts">
+          <figure id="bestWrap"><figcaption>Meilleure puissance tenue 20 min, par séance (W)</figcaption><div id="bestChart"></div></figure>
+          <figure><figcaption>Minutes de vélo par semaine</figcaption><div id="weekChart"></div>
+            <details><summary>Voir les chiffres</summary><table id="weekTable"></table></details></figure>
+        </div>
+      </div>
+      <h2>Mes séances</h2>
       <div id="history"></div>
       <h2>Réglages</h2>
       <label class="field">Ton poids (kg) <input id="setWeight" type="number" min="30" max="200" step="1"></label>
       <label class="field">Ta taille (cm) <input id="setHeight" type="number" min="120" max="220" step="1"></label>
+      <label class="field">Ta puissance seuil (W) <input id="setFtp" type="number" min="60" max="500" step="1" placeholder="—"></label>
+      <p class="hint">Remplie toute seule après le « Test 20 min ». Les séances en watts se règlent dessus. Vide : séances standard.</p>
       <p id="walkRef" class="hint"></p>
       <label class="field">Bips sonores <input id="setSound" type="checkbox"></label>
       <div class="row"><button id="demoBtn" class="quiet" type="button">Essayer sans vélo (démo)</button></div>
       <p class="hint">Le vélo apparaît sous le nom « BkoolFBike ». Ne jamais mettre à jour son firmware avec un outil Bkool/Zycle.</p>
+      <h2 id="syncBox">Relier le téléphone et le PC</h2>
+      <div id="syncOff">
+        <p class="hint">Tes séances sont envoyées dans ton dépôt GitHub privé « bkool-seances ». À faire une fois sur chaque appareil.</p>
+        <ol class="steps">
+          <li><a href="https://github.com/settings/personal-access-tokens/new?name=Bkool&amp;target_name=Peliju80&amp;expires_in=366&amp;contents=write" target="_blank" rel="noopener">Ouvrir la création de clé GitHub</a></li>
+          <li>« Repository access » : <b>Only select repositories</b> → <b>bkool-seances</b>.</li>
+          <li>« Permissions » : <b>Contents → Read and write</b>.</li>
+          <li><b>Generate token</b>, copie la clé et colle-la ici.</li>
+        </ol>
+        <input id="token" type="password" autocomplete="off" placeholder="github_pat_…" aria-label="Clé GitHub">
+        <div class="row"><button id="tokenBtn" class="primary" type="button">Relier cet appareil</button></div>
+      </div>
+      <div id="syncOn" hidden>
+        <p class="hint">Appareil relié : chaque séance terminée part toute seule, et celles de l'autre appareil arrivent ici.</p>
+        <div class="row"><button id="tokenOff" class="quiet" type="button">Ne plus relier cet appareil</button></div>
+      </div>
     </section>
   </main>
 
   <dialog id="summary">
     <h2>Séance terminée</h2>
+    <p id="sumTitle"></p>
     <div id="sumBody"></div>
     <div class="row">
       <button id="sumStrava" class="strava big2" type="button">Exporter pour Strava</button>
@@ -130,14 +160,26 @@
     </div>
   </dialog>
 
+  <dialog id="detailDlg" class="wideDlg">
+    <h2 id="detTitle"></h2>
+    <p id="detDate" class="hint"></p>
+    <figure><figcaption>Puissance pendant la séance (W)</figcaption><div id="detChart"></div></figure>
+    <div id="detBody"></div>
+    <div class="row">
+      <button id="detDelete" class="quiet" type="button">Supprimer</button>
+      <button id="detStrava" class="strava" type="button">Exporter pour Strava</button>
+      <button id="detClose" class="primary" type="button">Fermer</button>
+    </div>
+  </dialog>
+
   <dialog id="stravaDlg">
     <h2>Fichier prêt pour Strava</h2>
-    <p>Le fichier <b id="stravaFile"></b> est dans les <b>Téléchargements</b> du téléphone.</p>
+    <p>Le fichier <b id="stravaFile"></b> est dans tes <b>Téléchargements</b>.</p>
     <ol class="steps">
       <li>Appuie sur « Ouvrir l'import Strava » ci-dessous.</li>
-      <li>Si Strava te renvoie vers son appli : menu Chrome <b>⋮</b> → coche <b>« Version pour ordinateur »</b>.</li>
+      <li class="phone">Si Strava te renvoie vers son appli : menu Chrome <b>⋮</b> → coche <b>« Version pour ordinateur »</b>.</li>
       <li><b>Choisir des fichiers</b> → Téléchargements → le fichier <code>bkool-….tcx</code>.</li>
-      <li>Strava crée la sortie avec watts, cadence et distance. Tu peux la renommer et cocher « home trainer ».</li>
+      <li>Strava crée l'activité avec watts, cadence et distance. Tu peux la renommer et cocher « home trainer ».</li>
     </ol>
     <div class="row">
       <a class="btn strava" href="https://www.strava.com/upload/select" target="_blank" rel="noopener">Ouvrir l'import Strava</a>

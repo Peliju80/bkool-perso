@@ -2,12 +2,15 @@ import { orderFor, levelToSlope } from "./protocol.js";
 import { bluetoothAvailable, connectBike, demoBike } from "./ble.js";
 import {
   PRESET_WORKOUTS, PRESET_ROUTES, randomRoute, workoutDuration, routeLength, routeClimb,
-  stepAt, segAt, speedFrom, fmtTime,
+  stepAt, segAt, speedFrom, fmtTime, TEST_ID, scaleWorkout,
 } from "./plans.js";
 import { buildTcx, tcxName } from "./tcx.js";
-import { kcalFromKj, walkKcal, stepsFromKcal, meanPoints, missingSeconds, repairEntry } from "./calc.js";
+import { kcalFromKj, walkKcal, stepsFromKcal, meanPoints, missingSeconds, repairEntry, best20Of, progress, weekly, levelFactor } from "./calc.js";
 import { pipAvailable, pipOpen, onPipChange, drawPip, togglePip } from "./pip.js";
+import { createSync } from "./sync.js";
+import { chart } from "./charts.js";
 
+const LIBRE = "Séance home trainer Bkool";
 const $ = (id) => document.getElementById(id);
 const fmt1 = (n) => n.toFixed(1).replace(".", ",");
 const fmtInt = (n) => Math.round(n).toLocaleString("fr-FR");
@@ -18,8 +21,10 @@ const store = {
   get(k, d) { try { return JSON.parse(localStorage.getItem("bk." + k)) ?? d; } catch { return d; } },
   set(k, v) { localStorage.setItem("bk." + k, JSON.stringify(v)); },
 };
-const settings = Object.assign({ weight: 75, height: 175, sound: true }, store.get("settings", {}));
+const settings = Object.assign({ weight: 75, height: 175, ftp: null, sound: true }, store.get("settings", {}));
 const saveSettings = () => store.set("settings", settings);
+// Réglages déjà présents avant la synchro : ils comptent comme « modifiés », mais anciens
+if (store.get("profilAt", null) === null && ["settings", "workouts", "routes"].some((k) => localStorage.getItem("bk." + k))) store.set("profilAt", 1);
 let customWorkouts = store.get("workouts", []);
 let customRoutes = store.get("routes", []);
 
@@ -42,6 +47,10 @@ function describe(s) {
 let bike = null;
 let current = { mode: "level", value: 5 }; // ce qui est envoyé au vélo
 let live = { watts: 0, cadence: null };
+let appliedAt = 0; // dernier changement de réglage
+let recent = []; // mesures des 6 dernières secondes
+const learned = store.get("levels", {}); // watts par tr/min mesurés à chaque niveau
+const learnedDemo = {};
 const session = {
   kind: "libre", // libre | seance | parcours
   running: false,
@@ -95,6 +104,7 @@ function toast(msg, ms = 2500) {
 
 // ---------- Envoi au vélo ----------
 function apply(setting) {
+  if (setting.mode !== current.mode || setting.value !== current.value) appliedAt = Date.now();
   current = { ...setting };
   bike?.send(orderFor(current), current);
   renderDial();
@@ -130,14 +140,42 @@ function attach(b) {
   bike = b;
   setChip(b.demo ? "demo" : "ok", b.name);
   // Chaque mesure du vélo fait aussi avancer le chrono, même si Chrome ralentit les minuteries.
-  b.onData((d) => { tick(); live = d; });
+  b.onData((d) => { tick(); live = d; learn(d, b.demo); });
   b.onLink((s) => {
     $("lostBanner").hidden = s !== "lost";
-    if (s === "lost") { tick(); live = { watts: 0, cadence: 0 }; }
+    if (s === "lost") { tick(); live = { watts: 0, cadence: 0 }; recent = []; }
     setChip(s === "lost" ? "lost" : b.demo ? "demo" : "ok", b.name);
     if (s === "back") toast("Vélo reconnecté");
   });
   apply(current);
+}
+
+// Moyenne des dernières secondes, si on est en train de pédaler
+function recentMean() {
+  const l = recent.filter((r) => Date.now() - r.at < 6000);
+  if (!l.length) return null;
+  const avg = (k) => l.reduce((a, r) => a + r[k], 0) / l.length;
+  const m = { watts: avg("watts"), cadence: avg("cadence") };
+  return m.cadence > 40 && m.watts > 20 ? m : null;
+}
+// Apprend les watts obtenus à chaque niveau, une fois l'effort stabilisé (8 s après le changement)
+function learn(d, demo) {
+  const at = Date.now();
+  recent = [...recent.filter((r) => at - r.at < 6000), { at, watts: d.watts, cadence: d.cadence ?? 0 }];
+  if (current.mode !== "level" || at - appliedAt < 8000 || !(d.cadence > 40) || d.watts <= 20) return;
+  const x = ((demo ? learnedDemo : learned)[current.value] ??= { k: 0, n: 0 });
+  x.n = Math.min(200, x.n + 1);
+  x.k += (d.watts / d.cadence - x.k) / x.n;
+  if (!demo && x.n % 20 === 0) store.set("levels", learned);
+}
+function renderHint() {
+  let txt = "";
+  if (current.mode === "level") {
+    const k = levelFactor(bike?.demo ? learnedDemo : learned, Number(current.value));
+    const cad = Math.round((recentMean()?.cadence ?? 80) / 5) * 5;
+    if (k) txt = `≈ ${Math.round((k * cad) / 5) * 5} W à ${cad} tr/min`;
+  }
+  if ($("setHint").textContent !== txt) $("setHint").textContent = txt;
 }
 
 // ---------- Programmes (séance / parcours) ----------
@@ -192,7 +230,10 @@ function tickProgram() {
     return;
   }
   if (pos.index !== session.lastIndex) {
-    if (session.lastIndex !== -1) { beep(1040, 220); buzz(200); }
+    if (session.lastIndex !== -1) {
+      beep(1040, 220); buzz(200);
+      if (p.id === TEST_ID) session.adj = 0; // le réglage du test ne doit pas durcir le retour au calme
+    }
     session.lastIndex = pos.index;
     apply(programSetting());
   }
@@ -236,13 +277,14 @@ function resetSession() {
   Object.assign(session, {
     kind: "libre", running: false, started: false, elapsed: 0, distance: 0, speed: 0, energy: 0,
     wSum: 0, wN: 0, wMax: 0, cSum: 0, cN: 0, plan: null, adj: 0, lastIndex: -1, finished: false,
-    track: [], startedAt: 0, lastSample: -1, estSec: 0,
+    track: [], startedAt: 0, lastSample: -1, estSec: 0, demo: false,
   });
 }
 function start() {
   tick();
   session.startedAt = Date.now();
   session.started = true;
+  session.demo = !!bike?.demo;
   session.running = true;
   keepAwake(true);
   if (!bike) toast("Pense à connecter le vélo (en haut à droite)", 3500);
@@ -264,8 +306,16 @@ function finish(showSummary = true) {
   tick();
   const s = { ...session };
   const saved = showSummary && s.elapsed >= 60 ? saveHistory(s) : null;
-  if (showSummary) showSum(s, saved);
+  let newFtp = null;
+  if (saved?.best20 && s.plan?.id === TEST_ID && s.elapsed >= 1800 && !s.demo) {
+    newFtp = settings.ftp = Math.round(saved.best20 * 0.95);
+    saveSettings();
+    store.set("profilAt", Date.now());
+    renderSettings();
+  }
+  if (showSummary) showSum(s, saved, newFtp);
   resetSession();
+  if (saved) sync.sync();
   keepAwake(false);
   $("modeBar").hidden = false;
   $("progInfo").hidden = true;
@@ -292,7 +342,7 @@ function tick() {
     for (let left = dt; left > 0;) {
       const step = Math.min(1, left);
       left -= step;
-      advance(step, m, now - left * 1000);
+      advance(step, m, now - left * 1000, dt > GAP_SEC);
     }
     tickProgram();
     if (dt > 60) toast(`Appli endormie ${fmtTime(dt)} par Chrome : temps rattrapé. Ouvre la fenêtre flottante avant de partir.`, 7000);
@@ -301,7 +351,7 @@ function tick() {
   renderMetrics();
   if (pipOpen()) drawPip(pipData());
 }
-function advance(dt, m, at) {
+function advance(dt, m, at, estimated) {
   session.elapsed += dt;
   const w = m.watts || 0;
   session.energy += w * dt;
@@ -321,7 +371,7 @@ function advance(dt, m, at) {
     session.lastSample = sec;
     session.track.push([
       Math.round((at - session.startedAt) / 1000), Math.round(w), m.cadence ?? 0,
-      Math.round(session.distance), Math.round(session.speed * 100) / 100, 0,
+      Math.round(session.distance), Math.round(session.speed * 100) / 100, 0, ...(estimated ? [1] : []),
     ]);
   }
 }
@@ -361,6 +411,8 @@ function renderMetrics() {
   const kcal = kcalFromKj(session.energy / 1000);
   $("mKcal").textContent = fmtInt(kcal);
   $("mSteps").textContent = fmtInt(toSteps(kcal));
+  renderHint();
+  document.body.classList.toggle("riding", session.started);
   document.body.classList.toggle("paused", session.started && !session.running);
 }
 function renderDial() {
@@ -380,6 +432,9 @@ function renderButtons() {
   $("stopBtn").hidden = !session.started;
 }
 function setManualMode(mode) {
+  // Passer en watts sans à-coup : on part de la puissance du moment
+  const now = mode === "erg" && current.mode !== "erg" ? recentMean() : null;
+  if (now) manual.values.erg = Math.min(MODES.erg.max, Math.max(MODES.erg.min, Math.round(now.watts / 10) * 10));
   manual.mode = mode;
   document.querySelectorAll("#modeBar button").forEach((b) => b.classList.toggle("on", b.dataset.mode === mode));
   apply({ mode, value: manual.values[mode] });
@@ -460,7 +515,7 @@ function drawRoute(svg, r, d = -1) {
 }
 
 // ---------- Séances ----------
-const allWorkouts = () => [...customWorkouts, ...PRESET_WORKOUTS];
+const allWorkouts = () => [...customWorkouts, ...PRESET_WORKOUTS.map((w) => scaleWorkout(w, settings.ftp))];
 function renderWorkoutPick(keepId) {
   const sel = $("wSelect");
   const id = keepId ?? sel.value;
@@ -475,7 +530,7 @@ function renderWorkoutPick(keepId) {
   if (!(session.kind === "seance" && session.plan?.id === w.id)) drawWorkout($("wChart"), w);
   const ergs = w.steps.filter((s) => s.mode === "erg");
   const avg = ergs.length ? Math.round(ergs.reduce((a, s) => a + s.value * s.sec, 0) / ergs.reduce((a, s) => a + s.sec, 0)) : null;
-  $("wInfo").textContent = `${fmtTime(workoutDuration(w))} · ${w.steps.length} étapes${avg ? ` · ${avg} W en moyenne` : ""}. Pendant la séance, − / + rend tout plus facile ou plus dur.`;
+  $("wInfo").textContent = `${fmtTime(workoutDuration(w))} · ${w.steps.length} étapes${avg ? ` · ${avg} W en moyenne` : ""}. ${w.info ?? "Pendant la séance, − / + rend tout plus facile ou plus dur."}`;
 }
 const selectedWorkout = () => allWorkouts().find((w) => w.id === $("wSelect").value);
 
@@ -523,7 +578,7 @@ function openWorkoutEditor(base) {
       if (!w.steps.length) return toast("Ajoute au moins une étape");
       customWorkouts = customWorkouts.filter((x) => x.id !== w.id);
       customWorkouts.unshift(w);
-      store.set("workouts", customWorkouts);
+      store.set("workouts", customWorkouts); touchProfile();
       ed.hidden = true;
       renderWorkoutPick(w.id);
       toast("Séance enregistrée");
@@ -536,7 +591,7 @@ function openWorkoutEditor(base) {
       rm.onclick = () => {
         if (!confirm("Supprimer cette séance ?")) return;
         customWorkouts = customWorkouts.filter((x) => x.id !== w.id);
-        store.set("workouts", customWorkouts);
+        store.set("workouts", customWorkouts); touchProfile();
         ed.hidden = true;
         renderWorkoutPick();
       };
@@ -599,7 +654,7 @@ function openRouteEditor(base) {
       if (!r.segs.length) return toast("Ajoute au moins un tronçon");
       customRoutes = customRoutes.filter((x) => x.id !== r.id);
       customRoutes.unshift(r);
-      store.set("routes", customRoutes);
+      store.set("routes", customRoutes); touchProfile();
       ed.hidden = true;
       renderRoutePick(r.id);
       toast("Parcours enregistré");
@@ -612,7 +667,7 @@ function openRouteEditor(base) {
       rm.onclick = () => {
         if (!confirm("Supprimer ce parcours ?")) return;
         customRoutes = customRoutes.filter((x) => x.id !== r.id);
-        store.set("routes", customRoutes);
+        store.set("routes", customRoutes); touchProfile();
         ed.hidden = true;
         renderRoutePick();
       };
@@ -639,12 +694,14 @@ function walkCompare(x) {
 function summaryOf(s) {
   return {
     v: 2, // durée calée sur l'horloge
+    demo: !!s.demo,
+    weight: settings.weight,
     estSec: Math.round(s.estSec || 0),
     id: "s" + (s.startedAt || Date.now()),
     start: new Date(s.startedAt || Date.now()).toISOString(),
     date: new Date().toISOString(),
     kind: s.kind,
-    name: s.plan?.name ?? "Sortie libre",
+    name: s.plan?.name ?? LIBRE,
     sec: Math.round(s.elapsed),
     km: s.distance / 1000,
     avgW: s.wN ? Math.round(s.wSum / s.wN) : 0,
@@ -653,34 +710,67 @@ function summaryOf(s) {
     kj: Math.round(s.energy / 1000),
   };
 }
-const MAX_TRACKS = 40; // les traces seconde par seconde des 40 dernières sorties
+const MAX_TRACKS = 40; // les traces seconde par seconde des 40 dernières séances (toutes sont sur GitHub si relié)
+const trackKey = (id) => "bk.track." + id;
+const history = () => store.get("history", []);
+function setHistory(list) {
+  list.sort((a, b) => new Date(b.start ?? b.date) - new Date(a.start ?? a.date));
+  store.set("history", list);
+}
+function updateEntry(id, patch) {
+  setHistory(history().map((x) => (x.id === id ? { ...x, ...patch } : x)));
+  sync.touch(id);
+}
+function saveTrack(id, track) {
+  const data = JSON.stringify(track);
+  // Mémoire pleine : on libère les plus vieilles traces déjà envoyées sur GitHub
+  const old = history().filter((x) => x.id !== id && sync.isSynced(x.id) && localStorage.getItem(trackKey(x.id)));
+  for (;;) {
+    try { localStorage.setItem(trackKey(id), data); return true; }
+    catch { if (!old.length) return false; localStorage.removeItem(trackKey(old.pop().id)); }
+  }
+}
 function saveHistory(s) {
   const entry = summaryOf(s);
-  const h = store.get("history", []);
-  h.unshift(entry);
-  store.set("history", h.slice(0, 200));
-  try {
-    localStorage.setItem("bk.track." + entry.id, JSON.stringify(s.track));
-  } catch {
-    toast("Mémoire pleine : trace non gardée pour Strava", 4000);
-  }
-  // Ménage : on ne garde que les traces des sorties les plus récentes
-  const keep = new Set(h.slice(0, MAX_TRACKS).map((x) => "bk.track." + x.id));
-  Object.keys(localStorage).filter((k) => k.startsWith("bk.track.") && !keep.has(k)).forEach((k) => localStorage.removeItem(k));
-  renderHistory();
+  entry.best20 = best20Of(entry, s.track);
+  setHistory([entry, ...history()]);
+  if (!saveTrack(entry.id, s.track)) toast("Mémoire pleine : trace non gardée pour Strava", 4000);
+  // Ménage : seules les traces récentes, ou pas encore envoyées, restent sur l'appareil
+  for (const x of history().slice(MAX_TRACKS)) if (sync.isSynced(x.id) || !sync.connected()) localStorage.removeItem(trackKey(x.id));
+  renderBilan();
   return entry;
 }
-const getTrack = (entry) => {
-  try { return JSON.parse(localStorage.getItem("bk.track." + entry.id)); } catch { return null; }
+const localTrack = (id) => {
+  try { return JSON.parse(localStorage.getItem(trackKey(id))); } catch { return null; }
 };
+/** Trace d'une séance : sur l'appareil, sinon sur GitHub. */
+async function getTrack(entry) {
+  const t = localTrack(entry.id);
+  if (t) return t;
+  try { return await sync.remoteTrack(entry.id); }
+  catch { toast("Détail de la séance injoignable (réseau ?)", 4000); return null; }
+}
+
+// Séances d'avant cette version : identifiant, nom et record 20 min manquants
+function migrate() {
+  let changed = false;
+  const list = history().map((x) => {
+    const y = { ...x };
+    y.id ??= "s" + Date.parse(x.date);
+    if (y.name === "Sortie libre") y.name = LIBRE;
+    if (y.best20 === undefined) y.best20 = best20Of(y, localTrack(y.id));
+    if (JSON.stringify(x) !== JSON.stringify(y)) { changed = true; sync.touch(y.id); }
+    return y;
+  });
+  if (changed) setHistory(list);
+}
 
 // ---------- Export Strava (fichier TCX) ----------
 async function exportStrava(entry) {
-  const track = getTrack(entry);
-  if (!track?.length) { toast("Pas de trace enregistrée pour cette sortie", 4000); return; }
+  const track = await getTrack(entry);
+  if (!track?.length) { toast("Pas de trace enregistrée pour cette séance", 4000); return; }
   const name = tcxName(entry);
   const file = new File([buildTcx(entry, track)], name, { type: "application/vnd.garmin.tcx+xml" });
-  // Téléchargement dans « Téléchargements » du téléphone
   const url = URL.createObjectURL(file);
   const a = Object.assign(document.createElement("a"), { href: url, download: name });
   document.body.append(a);
@@ -689,46 +779,138 @@ async function exportStrava(entry) {
   setTimeout(() => URL.revokeObjectURL(url), 10000);
   $("stravaFile").textContent = name;
   $("stravaDlg").showModal();
+  updateEntry(entry.id, { strava: new Date().toISOString() });
+  renderBilan();
+  sync.sync();
+}
+function stravaBtn(x) {
+  const b = Object.assign(document.createElement("button"), { type: "button", className: "strava", textContent: x.strava ? "Strava ✓" : "Strava ↗" });
+  if (x.strava) b.title = "Fichier déjà créé le " + new Date(x.strava).toLocaleDateString("fr-FR");
+  b.onclick = () => exportStrava(x);
+  return b;
 }
 
-function showSum(s, saved) {
-  const x = saved ?? summaryOf(s);
-  $("sumStrava").hidden = !saved;
-  $("sumStrava").onclick = () => exportStrava(saved);
-  $("sumBody").innerHTML = `<p>${x.name}</p><div class="sumgrid">
-    <div><b>${fmtTime(x.sec)}</b><small>durée</small></div>
-    <div><b>${fmt2(x.km)}</b><small>km (estimés)</small></div>
-    <div><b>${x.avgW}</b><small>W moyens</small></div>
-    <div><b>${x.maxW}</b><small>W max</small></div>
-    <div><b>${x.avgC || "–"}</b><small>tr/min moyens</small></div>
-    <div><b>${fmtInt(kcalFromKj(x.kj))}</b><small>kcal</small></div></div>
+function sumGrid(x) {
+  const cells = [
+    [fmtTime(x.sec), "durée"], [fmt2(x.km), "km (estimés)"], [x.avgW, "W moyens"], [x.maxW, "W max"],
+    [x.avgC || "–", "tr/min moyens"], [fmtInt(kcalFromKj(x.kj)), "kcal"],
+  ];
+  return `<div class="sumgrid">${cells.map(([v, l]) => `<div><b>${v}</b><small>${l}</small></div>`).join("")}</div>
     <p>${walkCompare(x)}</p>
-    ${x.estSec > 60 ? `<p class="hint">Appli endormie pendant ${fmtTime(x.estSec)} : la durée est exacte, les watts et calories de ce passage sont estimés.</p>` : ""}
-    ${x.sec < 60 ? '<p class="hint">Moins d\'une minute : non enregistrée.</p>' : ""}`;
+    ${x.best20 ? `<p>Meilleure puissance tenue 20 min : <b>${x.best20} W</b></p>` : ""}
+    ${x.estSec > 60 ? `<p class="hint">Appli endormie pendant ${fmtTime(x.estSec)} : la durée est exacte, les watts et calories de ce passage sont estimés.</p>` : ""}`;
+}
+function showSum(s, saved, newFtp) {
+  const x = saved ?? summaryOf(s);
+  $("sumStrava").hidden = !saved || x.demo;
+  $("sumStrava").onclick = () => exportStrava(saved);
+  $("sumTitle").textContent = x.name;
+  $("sumBody").innerHTML = sumGrid(x) +
+    (newFtp ? `<p><b>Test terminé.</b> Les séances sont maintenant réglées sur ta puissance seuil : ${newFtp} W.</p>` : "") +
+    (x.sec < 60 ? "<p class=\"hint\">Moins d'une minute : non enregistrée.</p>" : "");
   $("summary").showModal();
 }
+const longDate = (x) => new Date(x.start ?? x.date).toLocaleString("fr-FR", { weekday: "short", day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
+
+async function openDetail(x) {
+  $("detTitle").textContent = x.name;
+  $("detDate").textContent = longDate(x);
+  $("detBody").innerHTML = sumGrid(x);
+  $("detStrava").hidden = x.demo;
+  $("detStrava").onclick = () => exportStrava(x);
+  $("detDelete").onclick = () => {
+    if (!confirm("Supprimer cette séance, sur tous tes appareils ?")) return;
+    sync.forget(x.id);
+    localStorage.removeItem(trackKey(x.id));
+    setHistory(history().filter((h) => h.id !== x.id));
+    $("detailDlg").close();
+    renderBilan();
+    sync.sync();
+  };
+  const box = $("detChart");
+  box._ro?.disconnect();
+  box.textContent = "Chargement de la courbe…";
+  $("detailDlg").dataset.id = x.id;
+  $("detailDlg").showModal();
+  const track = await getTrack(x);
+  if ($("detailDlg").dataset.id !== x.id) return;
+  if (!track?.length) { box.textContent = "Pas de courbe enregistrée pour cette séance."; return; }
+  // Un point par tranche, 200 au plus : lisible même sur une longue séance
+  const size = Math.max(5, Math.ceil(track.length / 200));
+  const pts = [];
+  for (let i = 0; i < track.length; i += size) {
+    const part = track.slice(i, i + size);
+    const a = meanPoints(part);
+    pts.push({ x: part[0][0], y: a.watts, tip: [`${Math.round(a.watts)} W`, `${a.cadence} tr/min · à ${fmtTime(part[0][0])}`] });
+  }
+  const total = pts.at(-1).x;
+  const every = [60, 120, 300, 600, 900, 1800, 3600].find((v) => total / v <= 6) ?? 7200;
+  const xTicks = [];
+  for (let t = 0; t <= total; t += every) xTicks.push({ x: t, text: `${t / 60} min` });
+  chart(box, pts, { xTicks, label: "Puissance pendant la séance, en watts" });
+}
+
+// ---------- Progrès ----------
+/** 57 min, 1 h 05 */
+function fmtDur(sec) {
+  const m = Math.round(sec / 60);
+  return m < 60 ? `${m} min` : `${Math.floor(m / 60)} h ${String(m % 60).padStart(2, "0")}`;
+}
+function renderProgress() {
+  const all = history().filter((x) => !x.demo);
+  $("progress").hidden = !all.length;
+  if (!all.length) return;
+  const p = progress(all);
+  const weeks = weekly(all);
+  const now = weeks.at(-1);
+  const ref = p.recent ?? p.before;
+  const plural = (n) => `${n} séance${n > 1 ? "s" : ""}`;
+  const tiles = [
+    [ref ? `${ref} W` : "–", "meilleure puissance 20 min", ref ? `${fmt1(ref / settings.weight)} W par kilo` : "fais le « Test 20 min »"],
+    [fmtDur(now.sec), "cette semaine", `${plural(now.count)} · ${fmtInt(kcalFromKj(now.kj))} kcal`],
+    [fmtDur(weeks.slice(-4).reduce((a, w) => a + w.sec, 0) / 4), "par semaine en moyenne", "sur 4 semaines"],
+  ];
+  $("tiles").innerHTML = tiles.map(([v, l, d]) => `<div><small>${l}</small><b>${v}</b><span>${d}</span></div>`).join("");
+
+  let msg;
+  if (p.pct != null) {
+    const way = p.pct >= 2 ? "Tu progresses" : p.pct <= -2 ? "Un peu en dessous" : "Niveau stable";
+    msg = `${way} : ${p.recent} W tenus 20 min ces 4 dernières semaines, contre ${p.before} W avant (${p.pct > 0 ? "+" : ""}${p.pct} %).`;
+  } else if (p.recent) msg = `Point de départ : ${p.recent} W tenus 20 min. La comparaison viendra après 4 semaines.`;
+  else if (p.before) msg = `Ton record est de ${p.before} W sur 20 min. Rien de mesuré sur 20 min ces 4 dernières semaines.`;
+  else msg = "Pas encore de point de départ : fais la séance « Test 20 min », puis refais-la dans 4 à 6 semaines.";
+  $("progMsg").textContent = msg;
+
+  const day = (d) => new Date(d).toLocaleDateString("fr-FR", { day: "numeric", month: "short" });
+  const best = all.filter((x) => x.best20).reverse();
+  $("bestWrap").hidden = best.length < 2;
+  if (best.length >= 2) {
+    const pts = best.map((x) => ({ x: +new Date(x.start ?? x.date), y: x.best20, tip: [`${x.best20} W`, `${day(x.start ?? x.date)} · ${x.name}`] }));
+    chart($("bestChart"), pts, { dots: true, xTicks: pts.map((q) => ({ x: q.x, text: day(q.x) })), label: "Meilleure puissance tenue 20 minutes, par séance" });
+  }
+  const mins = (w) => Math.round(w.sec / 60);
+  chart($("weekChart"), weeks.map((w, i) => ({ x: i, y: mins(w), tip: [`${mins(w)} min`, `semaine du ${day(w.start)} · ${plural(w.count)}`] })),
+    { type: "bar", xTicks: weeks.map((w, i) => ({ x: i, text: day(w.start) })), label: "Minutes de vélo par semaine" });
+  $("weekTable").innerHTML = "<tr><th>Semaine du</th><th>Séances</th><th>Durée</th><th>kcal</th></tr>" +
+    weeks.filter((w) => w.count).reverse().map((w) => `<tr><td>${day(w.start)}</td><td>${w.count}</td><td>${fmtDur(w.sec)}</td><td>${fmtInt(kcalFromKj(w.kj))}</td></tr>`).join("");
+}
+
+let shown = 30;
 function renderHistory() {
-  const h = store.get("history", []);
+  const h = history();
   const box = $("history");
   box.replaceChildren();
-  if (!h.length) { box.innerHTML = '<p class="hint">Aucun entraînement enregistré pour l\'instant.</p>'; return; }
-  const week = h.filter((x) => Date.now() - new Date(x.date) < 7 * 864e5);
-  const p = document.createElement("p");
-  p.className = "hint";
-  p.textContent = `7 derniers jours : ${week.length} sortie(s), ${fmtTime(week.reduce((a, x) => a + x.sec, 0))}, ${fmtInt(kcalFromKj(week.reduce((a, x) => a + x.kj, 0)))} kcal.`;
-  box.append(p);
-  for (const x of h.slice(0, 30)) {
+  if (!h.length) { box.innerHTML = "<p class=\"hint\">Aucune séance enregistrée pour l'instant.</p>"; return; }
+  for (const x of h.slice(0, shown)) {
     const d = document.createElement("div");
     d.className = "hist";
-    const date = new Date(x.date).toLocaleString("fr-FR", { weekday: "short", day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
-    d.innerHTML = `<div class="t"></div><div class="d"></div>`;
-    d.firstChild.textContent = `${x.name} — ${fmtTime(x.sec)}`;
-    d.lastChild.textContent = `${date} · ${x.avgW} W moy · ${x.maxW} W max · ${fmt1(x.km)} km · ${fmtInt(kcalFromKj(x.kj))} kcal ≈ ${fmtInt(toSteps(kcalFromKj(x.kj)))} pas`;
-    if (x.id && localStorage.getItem("bk.track." + x.id)) {
-      const b = Object.assign(document.createElement("button"), { type: "button", className: "strava", textContent: "Strava ↗" });
-      b.onclick = () => exportStrava(x);
-      d.prepend(b);
-    }
+    const open = Object.assign(document.createElement("button"), { type: "button", className: "open" });
+    open.innerHTML = '<span class="t"></span><span class="d"></span>';
+    open.firstChild.textContent = `${x.name} — ${fmtTime(x.sec)}${x.demo ? " (démo)" : ""}`;
+    open.lastChild.textContent = `${longDate(x)} · ${x.avgW} W moy · ${fmt1(x.km)} km · ${fmtInt(kcalFromKj(x.kj))} kcal ≈ ${fmtInt(toSteps(kcalFromKj(x.kj)))} pas`;
+    open.onclick = () => openDetail(x);
+    d.append(open);
+    if (!x.demo && (localStorage.getItem(trackKey(x.id)) || sync.isSynced(x.id))) d.append(stravaBtn(x));
     const missing = missingSeconds(x);
     if (missing) {
       const fix = document.createElement("div");
@@ -741,18 +923,75 @@ function renderHistory() {
     }
     box.append(d);
   }
+  if (h.length > shown) {
+    const more = Object.assign(document.createElement("button"), { type: "button", className: "quiet wide", textContent: "Voir les plus anciennes" });
+    more.onclick = () => { shown += 50; renderHistory(); };
+    box.append(more);
+  }
+}
+function renderBilan() { renderProgress(); renderHistory(); }
+
+// Séances d'avant la correction du chrono : on retrouve la durée réelle (départ → fin).
+async function fixEntry(x) {
+  if (!confirm(`Passer cette séance à ${fmtTime(x.sec + missingSeconds(x))} ? Les pauses éventuelles seront comptées aussi. Watts et calories du temps manquant seront estimés.`)) return;
+  const r = repairEntry(x, await getTrack(x));
+  if (!saveTrack(x.id, r.track)) { toast("Mémoire pleine : correction impossible", 4000); return; }
+  updateEntry(x.id, { ...r.entry, best20: best20Of(r.entry, r.track) });
+  renderBilan();
+  toast("Séance corrigée");
+  sync.sync();
 }
 
-// Sorties d'avant la correction du chrono : on retrouve la durée réelle (départ → fin).
-function fixEntry(x) {
-  if (!confirm(`Passer cette sortie à ${fmtTime(x.sec + missingSeconds(x))} ? Les pauses éventuelles seront comptées aussi. Watts et calories du temps manquant seront estimés.`)) return;
-  const r = repairEntry(x, getTrack(x));
-  try { localStorage.setItem("bk.track." + x.id, JSON.stringify(r.track)); }
-  catch { toast("Mémoire pleine : correction impossible", 4000); return; }
-  store.set("history", store.get("history", []).map((h) => (h.id === x.id ? r.entry : h)));
-  renderHistory();
-  toast("Sortie corrigée");
+// ---------- Synchronisation téléphone ↔ PC ----------
+const sync = createSync({
+  store,
+  local: {
+    entries: history,
+    upsert(entry) {
+      // La trace gardée ici peut être périmée (séance corrigée ailleurs) : elle sera relue sur GitHub
+      localStorage.removeItem(trackKey(entry.id));
+      setHistory([entry, ...history().filter((x) => x.id !== entry.id)]);
+    },
+    remove(id) { localStorage.removeItem(trackKey(id)); setHistory(history().filter((x) => x.id !== id)); },
+    track: localTrack,
+    profile: () => ({
+      updated: store.get("profilAt", 0), weight: settings.weight, height: settings.height, ftp: settings.ftp,
+      workouts: customWorkouts, routes: customRoutes,
+    }),
+    // Premier contact : on garde aussi les séances et parcours créés sur cet appareil
+    setProfile(p, first) {
+      const merge = (theirs = [], mine) => [...theirs, ...(first ? mine.filter((x) => !theirs.some((y) => y.id === x.id)) : [])];
+      customWorkouts = merge(p.workouts, customWorkouts);
+      customRoutes = merge(p.routes, customRoutes);
+      const added = customWorkouts.length + customRoutes.length > (p.workouts?.length ?? 0) + (p.routes?.length ?? 0);
+      Object.assign(settings, { weight: p.weight, height: p.height, ftp: p.ftp ?? null });
+      store.set("settings", settings);
+      store.set("workouts", customWorkouts);
+      store.set("routes", customRoutes);
+      store.set("profilAt", added ? Date.now() : p.updated);
+      renderSettings();
+      renderWorkoutPick();
+      renderRoutePick();
+    },
+  },
+  onStatus(s) {
+    const on = s.state !== "off";
+    $("syncOff").hidden = on;
+    $("syncOn").hidden = !on;
+    $("syncLine").className = "syncline " + s.state;
+    $("syncTxt").textContent = !on ? "Séances gardées sur cet appareil seulement."
+      : s.state === "ok" ? `Synchronisé à ${new Date(sync.lastSync()).toLocaleTimeString("fr-FR", { hour: "2-digit", minute: "2-digit" })}` : s.msg;
+    $("syncNow").textContent = on ? "Synchroniser" : "Relier mes appareils";
+    $("syncNow").disabled = s.state === "busy";
+    if (s.state === "ok") renderBilan();
+  },
+});
+function touchProfile() {
+  store.set("profilAt", Date.now());
+  if (!session.started) sync.sync();
 }
+// Pas de synchro pendant une séance, seulement à la fin
+const autoSync = () => { if (sync.connected() && !session.started && document.visibilityState === "visible") sync.sync(); };
 
 // ---------- Minuteur ----------
 const cd = { total: 600, left: 600, running: false, endAt: 0, lastBeep: null };
@@ -780,14 +1019,21 @@ $("demoBtn").onclick = async () => {
 $("startBtn").onclick = togglePause;
 $("stopBtn").onclick = () => { if (confirm("Terminer l'entraînement ?")) finish(true); };
 $("sumClose").onclick = () => $("summary").close();
+$("detClose").onclick = () => $("detailDlg").close();
 $("stravaClose").onclick = () => $("stravaDlg").close();
 $("minus").onclick = () => press(-1);
 $("plus").onclick = () => press(1);
 document.querySelectorAll("#modeBar button").forEach((b) => (b.onclick = () => setManualMode(b.dataset.mode)));
-document.querySelectorAll(".tabs button").forEach((b) => (b.onclick = () => {
-  document.querySelectorAll(".tabs button").forEach((x) => x.classList.toggle("on", x === b));
-  document.querySelectorAll(".panel").forEach((p) => (p.hidden = p.id !== "tab-" + b.dataset.tab));
-}));
+function showTab(name) {
+  document.querySelectorAll(".tabs button").forEach((x) => x.classList.toggle("on", x.dataset.tab === name));
+  document.querySelectorAll(".panel").forEach((p) => (p.hidden = p.id !== "tab-" + name));
+  document.body.classList.toggle("analyse", name === "bilan");
+}
+document.querySelectorAll(".tabs button").forEach((b) => (b.onclick = () => showTab(b.dataset.tab)));
+// Sur PC : ouverture directe sur le bilan, en grand
+const isPc = matchMedia("(min-width: 900px) and (pointer: fine)").matches;
+document.body.classList.toggle("pc", isPc);
+if (isPc) showTab("bilan");
 
 $("wSelect").onchange = () => { $("wEditor").hidden = true; renderWorkoutPick(); };
 $("wStart").onclick = () => { const w = selectedWorkout(); if (w) startProgram("seance", w); };
@@ -824,10 +1070,43 @@ $("cdStart").onclick = () => {
 };
 $("cdReset").onclick = () => { cd.running = false; cd.left = cd.total; renderCd(); };
 
-$("setWeight").value = settings.weight;
-$("setWeight").onchange = () => { settings.weight = Math.min(200, Math.max(30, Number($("setWeight").value) || 75)); $("setWeight").value = settings.weight; saveSettings(); renderWalkRef(); renderHistory(); };
-$("setHeight").value = settings.height;
-$("setHeight").onchange = () => { settings.height = Math.min(220, Math.max(120, Number($("setHeight").value) || 175)); $("setHeight").value = settings.height; saveSettings(); renderWalkRef(); renderHistory(); };
+function renderSettings() {
+  $("setWeight").value = settings.weight;
+  $("setHeight").value = settings.height;
+  $("setFtp").value = settings.ftp ?? "";
+  renderWalkRef();
+}
+function settingInput(id, key, read) {
+  $(id).onchange = () => {
+    settings[key] = read(Number($(id).value));
+    saveSettings();
+    renderSettings();
+    renderWorkoutPick();
+    renderBilan();
+    touchProfile();
+  };
+}
+settingInput("setWeight", "weight", (v) => Math.min(200, Math.max(30, v || 75)));
+settingInput("setHeight", "height", (v) => Math.min(220, Math.max(120, v || 175)));
+settingInput("setFtp", "ftp", (v) => (v ? Math.min(500, Math.max(60, Math.round(v))) : null));
+
+$("syncNow").onclick = () => { if (sync.connected()) sync.sync(); else $("syncBox").scrollIntoView({ behavior: "smooth" }); };
+$("tokenBtn").onclick = async () => {
+  const t = $("token").value.trim();
+  if (!t) return toast("Colle d'abord ta clé GitHub");
+  $("tokenBtn").disabled = true;
+  try {
+    if (await sync.connect(t)) { $("token").value = ""; toast("Appareil relié : séances synchronisées", 4000); }
+  } catch (e) {
+    toast(e instanceof TypeError ? "Connexion impossible : vérifie le réseau." : e.message, 7000);
+  }
+  $("tokenBtn").disabled = false;
+};
+$("tokenOff").onclick = () => { if (confirm("Ne plus synchroniser cet appareil ? Les séances déjà enregistrées restent.")) sync.disconnect(); };
+window.addEventListener("online", autoSync);
+document.addEventListener("visibilitychange", autoSync);
+setInterval(autoSync, 60000);
+
 $("setSound").checked = settings.sound;
 $("setSound").onchange = () => { settings.sound = $("setSound").checked; saveSettings(); };
 
@@ -840,8 +1119,10 @@ onPipChange((open) => ($("pipBtn").textContent = open ? "Fermer la fenêtre flot
 setInterval(tick, 250);
 renderWorkoutPick();
 renderRoutePick();
-renderWalkRef();
-renderHistory();
+renderSettings();
+migrate();
+renderBilan();
+sync.sync();
 renderCd();
 renderButtons();
 renderDial();
