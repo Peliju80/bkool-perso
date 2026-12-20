@@ -958,17 +958,19 @@ const sync = createSync({
       updated: store.get("profilAt", 0), weight: settings.weight, height: settings.height, ftp: settings.ftp,
       workouts: customWorkouts, routes: customRoutes,
     }),
-    // Premier contact : on garde aussi les séances et parcours créés sur cet appareil
+    // Premier contact : on garde aussi les séances et parcours créés sur cet appareil,
+    // et ses réglages s'ils sont plus récents que ceux du dépôt
     setProfile(p, first) {
       const merge = (theirs = [], mine) => [...theirs, ...(first ? mine.filter((x) => !theirs.some((y) => y.id === x.id)) : [])];
       customWorkouts = merge(p.workouts, customWorkouts);
       customRoutes = merge(p.routes, customRoutes);
       const added = customWorkouts.length + customRoutes.length > (p.workouts?.length ?? 0) + (p.routes?.length ?? 0);
-      Object.assign(settings, { weight: p.weight, height: p.height, ftp: p.ftp ?? null });
+      const mineAt = store.get("profilAt", 0);
+      if (mineAt <= p.updated) Object.assign(settings, { weight: p.weight, height: p.height, ftp: p.ftp ?? null });
       store.set("settings", settings);
       store.set("workouts", customWorkouts);
       store.set("routes", customRoutes);
-      store.set("profilAt", added ? Date.now() : p.updated);
+      store.set("profilAt", added ? Date.now() : Math.max(mineAt, p.updated));
       renderSettings();
       renderWorkoutPick();
       renderRoutePick();
@@ -1076,19 +1078,32 @@ function renderSettings() {
   $("setFtp").value = settings.ftp ?? "";
   renderWalkRef();
 }
-function settingInput(id, key, read) {
-  $(id).onchange = () => {
-    settings[key] = read(Number($(id).value));
+// Enregistré dès que la valeur tapée est plausible : sur téléphone, on ferme souvent sans toucher ailleurs.
+// Une valeur hors limites est ignorée, l'ancienne revient à l'écran.
+function settingInput(id, key, min, max, optional) {
+  const keep = () => {
+    const txt = $(id).value.trim();
+    const v = txt ? Math.round(Number(txt)) : null;
+    if (v === null ? !optional : !(v >= min && v <= max)) return;
+    if (settings[key] === v) return;
+    settings[key] = v;
     saveSettings();
+    store.set("profilAt", Date.now());
+    renderWalkRef();
+  };
+  $(id).oninput = keep;
+  $(id).onchange = () => {
+    keep();
     renderSettings();
     renderWorkoutPick();
     renderBilan();
-    touchProfile();
+    toast(`Enregistré : ${settings.weight} kg, ${settings.height} cm${settings.ftp ? `, seuil ${settings.ftp} W` : ""}`);
+    autoSync();
   };
 }
-settingInput("setWeight", "weight", (v) => Math.min(200, Math.max(30, v || 75)));
-settingInput("setHeight", "height", (v) => Math.min(220, Math.max(120, v || 175)));
-settingInput("setFtp", "ftp", (v) => (v ? Math.min(500, Math.max(60, Math.round(v))) : null));
+settingInput("setWeight", "weight", 30, 200);
+settingInput("setHeight", "height", 120, 220);
+settingInput("setFtp", "ftp", 60, 500, true);
 
 $("syncNow").onclick = () => { if (sync.connected()) sync.sync(); else $("syncBox").scrollIntoView({ behavior: "smooth" }); };
 $("tokenBtn").onclick = async () => {
@@ -1116,6 +1131,7 @@ $("pipBtn").hidden = !pipAvailable();
 $("pipBtn").onclick = onPipClick;
 onPipChange((open) => ($("pipBtn").textContent = open ? "Fermer la fenêtre flottante" : "Fenêtre flottante"));
 
+navigator.storage?.persist?.().catch(() => {}); // demande à Chrome de ne jamais faire le ménage dans nos données
 setInterval(tick, 250);
 renderWorkoutPick();
 renderRoutePick();
