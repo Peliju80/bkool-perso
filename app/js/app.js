@@ -9,6 +9,7 @@ import { kcalFromKj, walkKcal, stepsFromKcal, meanPoints, missingSeconds, repair
 import { pipAvailable, pipOpen, onPipChange, drawPip, togglePip } from "./pip.js";
 import { createSync } from "./sync.js";
 import { chart } from "./charts.js";
+import { pedalWatch, idleTail, trimIdle } from "./auto.js";
 
 const LIBRE = "Séance home trainer Bkool";
 const $ = (id) => document.getElementById(id);
@@ -90,7 +91,7 @@ async function keepAwake(on) {
   } catch { /* refusé */ }
 }
 document.addEventListener("visibilitychange", () => {
-  if (document.visibilityState !== "visible") return;
+  if (document.visibilityState !== "visible") return saveDraft();
   tick(); // rattrape tout de suite le temps passé en arrière-plan
   if (session.running) { wakeLock = null; keepAwake(true); }
 });
@@ -120,7 +121,9 @@ async function onConnectClick() {
   if (bike) {
     if (!confirm(`Déconnecter ${bike.name} ? Le vélo repassera sur plat.`)) return;
     await bike.disconnect();
+    tick();
     bike = null;
+    live = { watts: 0, cadence: null };
     setChip("", "Connecter le vélo");
     return;
   }
@@ -140,7 +143,12 @@ function attach(b) {
   bike = b;
   setChip(b.demo ? "demo" : "ok", b.name);
   // Chaque mesure du vélo fait aussi avancer le chrono, même si Chrome ralentit les minuteries.
-  b.onData((d) => { tick(); live = d; learn(d, b.demo); });
+  b.onData((d) => {
+    tick();
+    live = d;
+    learn(d, b.demo);
+    if (!b.demo && !session.running && watch.feed(Date.now(), d.cadence > 20 || d.watts > 20)) autoStart();
+  });
   b.onLink((s) => {
     $("lostBanner").hidden = s !== "lost";
     if (s === "lost") { tick(); live = { watts: 0, cadence: 0 }; recent = []; }
@@ -200,7 +208,7 @@ function programSetting() {
 }
 
 function startProgram(kind, plan) {
-  if (session.started && !confirm("Arrêter l'entraînement en cours et lancer celui-ci ?")) return;
+  if (session.started && !confirm("Enregistrer la séance en cours et lancer celle-ci ?")) return;
   if (session.started) finish(false);
   resetSession();
   session.kind = kind;
@@ -226,7 +234,7 @@ function tickProgram() {
     apply({ mode: "level", value: 1 });
     $("progNow").textContent = "Terminé — pédale tranquille";
     $("progLeft").textContent = "";
-    $("progNext").textContent = "Appuie sur « Terminer » pour enregistrer";
+    $("progNext").textContent = "Enregistré tout seul quand tu t'arrêtes";
     return;
   }
   if (pos.index !== session.lastIndex) {
@@ -277,7 +285,7 @@ function resetSession() {
   Object.assign(session, {
     kind: "libre", running: false, started: false, elapsed: 0, distance: 0, speed: 0, energy: 0,
     wSum: 0, wN: 0, wMax: 0, cSum: 0, cN: 0, plan: null, adj: 0, lastIndex: -1, finished: false,
-    track: [], startedAt: 0, lastSample: -1, estSec: 0, demo: false,
+    track: [], startedAt: 0, lastSample: -1, estSec: 0, demo: false, manual: false, endAt: 0,
   });
 }
 function start() {
@@ -293,21 +301,55 @@ function start() {
 function togglePause() {
   if (!session.started) {
     resetSession();
-    session.kind = "libre";
     start();
+    session.manual = true;
     return;
   }
+  setRunning(!session.running);
+}
+function setRunning(on) {
   tick();
-  session.running = !session.running;
-  keepAwake(session.running);
+  if (!session.started) return;
+  session.running = on;
+  if (!on) watch.block(Date.now());
+  if (cd.owner) cdRun(on); // le minuteur suit la séance qu'il a lancée
+  keepAwake(on);
+  saveDraft();
   renderButtons();
+}
+// On pédale sans avoir rien lancé (ou en pause) : la séance part toute seule
+const watch = pedalWatch();
+function autoStart() {
+  if (session.started) { setRunning(true); toast("Séance reprise"); return; }
+  resetSession();
+  start();
+  toast("Séance démarrée : tout est enregistré", 4000);
+}
+// Copie de secours pendant la séance : si l'appli se ferme, elle est enregistrée à la réouverture
+let draftAt = 0;
+function saveDraft() {
+  if (!session.started) return;
+  draftAt = Date.now();
+  try { store.set("draft", { ...session, endAt: draftAt }); } catch { /* mémoire pleine : la séance continue */ }
+}
+function recoverDraft() {
+  const d = store.get("draft", null);
+  if (d?.track?.length && d.elapsed >= 60) {
+    const x = saveHistory(trimIdle(d));
+    toast(`Séance interrompue retrouvée et enregistrée (${fmtTime(x.sec)})`, 7000);
+  }
+  localStorage.removeItem("bk.draft");
 }
 function finish(showSummary = true) {
   tick();
-  const s = { ...session };
-  const saved = showSummary && s.elapsed >= 60 ? saveHistory(s) : null;
+  if (session.started) endSession(showSummary); // tick() a pu la terminer
+}
+function endSession(showSummary) {
+  const s = trimIdle(session);
+  const saved = s.elapsed >= 60 ? saveHistory({ ...s }) : null;
+  localStorage.removeItem("bk.draft");
   let newFtp = null;
-  if (saved?.best20 && s.plan?.id === TEST_ID && s.elapsed >= 1800 && !s.demo) {
+  if (saved?.best20 && s.plan?.id === TEST_ID && session.elapsed >= 1800 && !s.demo) {
     newFtp = settings.ftp = Math.round(saved.best20 * 0.95);
     saveSettings();
     store.set("profilAt", Date.now());
@@ -315,6 +357,8 @@ function finish(showSummary = true) {
   }
   if (showSummary) showSum(s, saved, newFtp);
   resetSession();
+  watch.block(Date.now());
+  if (cd.owner) cdStop();
   if (saved) sync.sync();
   keepAwake(false);
   $("modeBar").hidden = false;
@@ -331,7 +375,9 @@ const GAP_SEC = 10; // au-delà, les watts n'ont pas été mesurés : on prend l
 let lastTick = Date.now();
 function tick() {
   const now = Date.now();
-  const dt = Math.max(0, (now - lastTick) / 1000);
+  // Séance lancée par le minuteur : elle s'arrête à l'heure prévue, même si l'appli dormait à ce moment-là
+  const upTo = cd.running && cd.owner ? Math.min(now, cd.endAt) : now;
+  const dt = Math.max(0, (upTo - lastTick) / 1000);
   lastTick = now;
   if (session.running) {
     let m = live;
@@ -342,12 +388,21 @@ function tick() {
     for (let left = dt; left > 0;) {
       const step = Math.min(1, left);
       left -= step;
-      advance(step, m, now - left * 1000, dt > GAP_SEC);
+      advance(step, m, upTo - left * 1000, dt > GAP_SEC);
     }
     tickProgram();
     if (dt > 60) toast(`Appli endormie ${fmtTime(dt)} par Chrome : temps rattrapé. Ouvre la fenêtre flottante avant de partir.`, 7000);
+    if (now - draftAt >= 10000) saveDraft();
   }
   cdTick(now);
+  // Programme fini, ou chrono oublié : on enregistre quand les pédales sont arrêtées depuis un moment
+  if (session.running) {
+    const idle = idleTail(session.track);
+    if (idle < session.track.length && idle >= (session.finished ? 30 : 300)) {
+      endSession(true);
+      toast("Tu ne pédales plus : séance enregistrée", 6000);
+    }
+  }
   renderMetrics();
   if (pipOpen()) drawPip(pipData());
 }
@@ -412,6 +467,10 @@ function renderMetrics() {
   $("mKcal").textContent = fmtInt(kcal);
   $("mSteps").textContent = fmtInt(toSteps(kcal));
   renderHint();
+  const rec = session.running ? "● Séance en cours, sauvegardée au fur et à mesure"
+    : session.started ? "En pause : repart toute seule quand tu pédales"
+    : "La séance démarre toute seule dès que tu pédales, vélo connecté";
+  if ($("recLine").textContent !== rec) $("recLine").textContent = rec;
   document.body.classList.toggle("riding", session.started);
   document.body.classList.toggle("paused", session.started && !session.running);
 }
@@ -699,7 +758,7 @@ function summaryOf(s) {
     estSec: Math.round(s.estSec || 0),
     id: "s" + (s.startedAt || Date.now()),
     start: new Date(s.startedAt || Date.now()).toISOString(),
-    date: new Date().toISOString(),
+    date: new Date(s.endAt || Date.now()).toISOString(),
     kind: s.kind,
     name: s.plan?.name ?? LIBRE,
     sec: Math.round(s.elapsed),
@@ -733,7 +792,10 @@ function saveTrack(id, track) {
 function saveHistory(s) {
   const entry = summaryOf(s);
   entry.best20 = best20Of(entry, s.track);
-  setHistory([entry, ...history()]);
+  const known = history().some((x) => x.id === entry.id); // déjà récupérée depuis un autre onglet
+  setHistory([entry, ...history().filter((x) => x.id !== entry.id)]);
+  if (known) sync.touch(entry.id);
+  localStorage.removeItem("bk.draft"); // libère la place pour la trace
   if (!saveTrack(entry.id, s.track)) toast("Mémoire pleine : trace non gardée pour Strava", 4000);
   // Ménage : seules les traces récentes, ou pas encore envoyées, restent sur l'appareil
   for (const x of history().slice(MAX_TRACKS)) if (sync.isSynced(x.id) || !sync.connected()) localStorage.removeItem(trackKey(x.id));
@@ -808,7 +870,7 @@ function showSum(s, saved, newFtp) {
   $("sumBody").innerHTML = sumGrid(x) +
     (newFtp ? `<p><b>Test terminé.</b> Les séances sont maintenant réglées sur ta puissance seuil : ${newFtp} W.</p>` : "") +
     (x.sec < 60 ? "<p class=\"hint\">Moins d'une minute : non enregistrée.</p>" : "");
-  $("summary").showModal();
+  if (!$("summary").open) $("summary").showModal();
 }
 const longDate = (x) => new Date(x.start ?? x.date).toLocaleString("fr-FR", { weekday: "short", day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
 
@@ -996,7 +1058,14 @@ function touchProfile() {
 const autoSync = () => { if (sync.connected() && !session.started && document.visibilityState === "visible") sync.sync(); };
 
 // ---------- Minuteur ----------
-const cd = { total: 600, left: 600, running: false, endAt: 0, lastBeep: null };
+// owner : le minuteur pilote la séance (il la met en pause et l'enregistre à la fin)
+const cd = { total: 600, left: 600, running: false, endAt: 0, lastBeep: null, owner: false };
+function cdRun(on) {
+  cd.running = on;
+  if (on) { cd.endAt = Date.now() + cd.left * 1000; cd.lastBeep = null; }
+  renderCd();
+}
+function cdStop() { Object.assign(cd, { running: false, left: cd.total, owner: false }); renderCd(); }
 function renderCd() { $("cdShow").textContent = fmtTime(Math.ceil(cd.left)); $("cdStart").textContent = cd.running ? "Pause" : cd.left < cd.total ? "Reprendre" : "Lancer le minuteur"; }
 function cdTick(now) {
   if (!cd.running) return;
@@ -1004,9 +1073,15 @@ function cdTick(now) {
   const s = Math.ceil(cd.left);
   if (s <= 3 && s > 0 && s !== cd.lastBeep) { cd.lastBeep = s; beep(660, 90); }
   if (cd.left === 0) {
-    cd.running = false;
+    const owner = cd.owner;
+    const endAt = cd.endAt;
+    cdStop();
     beep(880, 700); buzz([400, 150, 400, 150, 400]);
-    toast("⏰ Minuteur terminé", 5000);
+    if (owner && session.started) {
+      session.endAt = endAt;
+      endSession(true);
+      toast("⏰ Minuteur terminé : séance enregistrée", 6000);
+    } else toast("⏰ Minuteur terminé", 5000);
   }
   renderCd();
 }
@@ -1019,7 +1094,7 @@ $("demoBtn").onclick = async () => {
   toast("Mode démo : un vélo simulé envoie des watts");
 };
 $("startBtn").onclick = togglePause;
-$("stopBtn").onclick = () => { if (confirm("Terminer l'entraînement ?")) finish(true); };
+$("stopBtn").onclick = () => { if (confirm("Terminer et enregistrer la séance ?")) finish(true); };
 $("sumClose").onclick = () => $("summary").close();
 $("detClose").onclick = () => $("detailDlg").close();
 $("stravaClose").onclick = () => $("stravaDlg").close();
@@ -1060,17 +1135,21 @@ $("cdPresets").onclick = (e) => {
   const m = Number(e.target.dataset.min);
   if (!m) return;
   document.querySelectorAll("#cdPresets button").forEach((b) => b.classList.toggle("on", b === e.target));
-  Object.assign(cd, { total: m * 60, left: m * 60, running: false });
-  renderCd();
+  cd.total = m * 60;
+  cdStop();
 };
 $("cdStart").onclick = () => {
   tick();
-  if (cd.left === 0) cd.left = cd.total;
-  cd.running = !cd.running;
-  if (cd.running) { cd.endAt = Date.now() + cd.left * 1000; cd.lastBeep = null; }
-  renderCd();
+  const on = !cd.running;
+  if (on && !session.started) { resetSession(); start(); }
+  // Minuteur lancé au milieu d'une séance démarrée à la main ou d'un programme : simple sonnerie
+  if (on && !cd.owner) cd.owner = session.kind === "libre" && (!session.manual || session.elapsed < 120);
+  if (cd.owner) setRunning(on); else cdRun(on);
 };
-$("cdReset").onclick = () => { cd.running = false; cd.left = cd.total; renderCd(); };
+$("cdReset").onclick = () => {
+  cdStop();
+  if (session.started) toast("Minuteur remis à zéro. La séance continue : « Terminer » pour l'enregistrer.", 5000);
+};
 
 function renderSettings() {
   $("setWeight").value = settings.weight;
@@ -1137,6 +1216,7 @@ renderWorkoutPick();
 renderRoutePick();
 renderSettings();
 migrate();
+recoverDraft();
 renderBilan();
 sync.sync();
 renderCd();

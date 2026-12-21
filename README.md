@@ -4,6 +4,7 @@ Appli web pour piloter le **Bkool Smart Bike** (« BkoolFBike ») depuis Chrome 
 depuis que les applis Bkool ne fonctionnent plus.
 
 - Niveaux 1-20 (pente simulée), mode ERG (watts fixes), résistance en %
+- Séance démarrée au pédalage ou par le minuteur, sauvegardée en continu, enregistrée toute seule à la fin
 - Minuteur, séances à courbe de puissance (modifiables), parcours avec profil de pente
 - Chrono et minuteur calés sur l'horloge (temps rattrapé si Chrome endort l'appli), fenêtre flottante
 - Calories et équivalent en pas à pied (selon poids et taille)
